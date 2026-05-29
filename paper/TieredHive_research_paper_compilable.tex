@@ -1,0 +1,635 @@
+\documentclass[10pt]{article}
+
+% Converter-safe version:
+% - no IEEEtran class
+% - no TikZ
+% - no algorithm/algpseudocode package
+% - no booktabs
+% - no non-ASCII characters
+% This should compile on a basic pdfLaTeX installation.
+
+\title{TieredHive: Pressure-Driven Two-Level GPU Hashing for High-Load Skewed Workloads}
+\author{Jannatul Ferdous}
+\date{May 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+GPU hash tables are central to database joins, analytics, graph processing, and
+high-throughput key-value workloads. Existing warp-cooperative GPU hash tables
+such as Hive achieve high throughput when bucket pressure is moderate, but their
+performance degrades under high load and skew as bucket occupancy rises, cuckoo
+displacement chains lengthen, and stash pressure increases. This paper presents
+TieredHive, a pressure-driven two-level GPU hash table that extends Hive with a
+Tier 2 overflow table, compact per-bucket redirect metadata, metadata-gated
+lookups, stash fallback, and predictive Tier 2 growth.
+
+TieredHive does not claim universal dominance. Its purpose is narrower: reduce
+the cost of high-load, skewed, update-heavy or insert-pressure workloads by
+routing pressured Tier 1 buckets into a bounded-probe Tier 2 path before
+same-table displacement becomes expensive. On Tesla T4, a Zipfian pressure sweep
+over YCSB-style A--C workloads shows that TieredHive is negative under uniform
+and mild skew, reaches a Hive-relative crossover near theta=0.99, and becomes
+strongly positive at theta=1.2 and theta=1.5. At theta=1.5, TieredHive achieves
+3.090x median geomean speedup versus fair-memory Hive and 2.366x versus
+BiggerHive over high-load A--C cells. On L40S, the main A--C gate achieves
+3.47x geomean speedup versus Hive and 2.85x versus BiggerHive at table size 20.
+A LangGraph shared-scratchpad trace study finds natural multi-agent memory
+access at theta=1.215 with a 44.2\% insert/update mix; a clean matched-theta T4
+validation at theta=1.2 and YCSB-style A shows 3.149x median geomean speedup
+versus Hive and 2.632x versus BiggerHive, and direct T4 replay shows 2.832x
+median speedup versus Hive for a natural per-session trace and 2.812x for the
+retained combined trace. A device-resident batch sweep against a single-thread
+CPU baseline shows GPU crossover by 4,012 timed operations on the original
+per-session trace and shows that a scaled-small 1K-key trace remains positive
+for TieredHive versus Hive, though with narrower margins. Negative results are also reported:
+lookup-only and join-probe workloads remain weaker than single-table Hive.
+\end{abstract}
+
+\section{Introduction}
+
+GPU hash tables are widely used in high-throughput analytics, joins, graph
+workloads, and dynamic key-value processing. Their performance depends heavily
+on how well insertion, lookup, update, and deletion paths avoid irregular memory
+access, excessive atomics, and long retry chains.
+
+Hive is a warp-cooperative, bucketized GPU hash table that uses compact
+per-bucket metadata and cooperative tiles to achieve high throughput. Like other
+single-table bucketized designs, Hive faces a difficult regime at high load
+factors and under skew. When some buckets become hot or nearly full, insertions
+can trigger longer probe paths, cuckoo displacement, and stash fallback.
+
+TieredHive explores whether a Hive-style GPU hash table can improve high-load
+skewed throughput by routing locally pressured buckets into a small overflow
+tier before same-table displacement dominates. The current artifact shows a
+qualified but useful answer: TieredHive is not better under uniform traffic or
+lookup-only batches, but it is strong under high-load skewed YCSB-style A--C and
+growth-pressure fresh-insert workloads.
+
+The contributions are:
+
+\begin{itemize}
+\item A pressure-driven two-tier GPU hash table that routes hot Tier 1 buckets
+into a bounded-probe Tier 2 overflow table.
+\item A compact metadata layout reusing Hive's 32-bit freeMask word for slot
+availability, Tier 2 filter bits, redirect state, and stash state.
+\item Implementation-faithful insert and lookup algorithms, including
+recent-window routing, redirect-then-Tier-2-replace behavior, bucket-level Tier
+2 probing, and stash fallback.
+\item A predictive Tier 2 growth policy based on recent Tier 2 fill trajectory.
+\item An evaluation that reports both wins and limitations across T4 and L40S.
+\end{itemize}
+
+\section{Background: Hive}
+
+Hive is the baseline design. It stores key-value pairs in fixed-size buckets and
+uses a compact metadata word per bucket. Each bucket contains eight key-value
+slots. A small cooperative tile scans and updates a bucket in parallel.
+
+Hive's common path is fast because scanning within a bucket is cooperative and
+metadata is compact. Its challenge is localized pressure. At high load or under
+skew, some buckets become full or nearly full. A single-table design must
+resolve this pressure inside the same table, often through displacement or stash
+mechanisms.
+
+\section{TieredHive Design}
+
+TieredHive consists of a Hive-style Tier 1 table, a smaller Tier 2 overflow
+table using bounded bucket-level linear probing, a per-primary-bucket stash for
+correctness fallback, and an optional recent-window side tier for latest-key
+workloads. Tier 1 and Tier 2 both use eight packed 64-bit key-value slots per
+bucket. Bucket work is performed by four-thread cooperative tiles; with
+vectorized scanning enabled, each lane loads two slots and the tile covers the
+whole bucket. Promotion is pressure-driven rather than global: hot or
+already-redirected Tier 1 buckets are skipped during the slot-claim phase,
+while colder candidates can still accept the key. Tier 2 probes four
+consecutive buckets and then falls back to the per-primary-bucket stash. The
+current artifact does not perform Tier 2 cuckoo displacement.
+
+\subsection{Operation Flow}
+
+\begin{verbatim}
+Operation(k,v)
+    |
+    v
+recent-window key? -- yes --> recent side tier --> return
+    |
+   no
+    v
+Tier 1 replace / lookup
+    |
+    v
+T1 hit? -- yes --> return
+    |
+   no
+    v
+redirect bit + filter says maybe?
+    | yes
+    v
+Tier 2 4-bucket bounded probe
+    |
+    v
+found / placed? -- yes --> return
+    |
+   no
+    v
+stash fallback --> miss / fail
+\end{verbatim}
+
+The stash path is a correctness component, not an optional diagram detail. The
+recent-window path is optional and disabled in the core A--C experiments.
+
+\subsection{freeMask Metadata Layout}
+
+\begin{center}
+\begin{tabular}{|l|l|l|}
+\hline
+Bits & Meaning & Purpose \\
+\hline
+0--7 & Slot availability & Hive slot mask; 1 means free \\
+8--29 & Tier 2 filter payload & Eleven two-bit counters by default \\
+30 & Redirect flag & Bucket has or may have promoted keys \\
+31 & Stash flag & Primary bucket has stash entries \\
+\hline
+\end{tabular}
+\end{center}
+
+The default filter layout uses eleven two-bit saturating counters. A compile-time
+ablation also implements a four-bit count plus 18-bit Bloom filter. The Bloom
+variant improves negative-heavy join probes internally, but does not improve the
+main YCSB-style A--C result.
+
+\subsection{Insert Path}
+
+The insert path below matches the implementation. The real code does not simply
+send redirected keys directly to Tier 2 insertion. It checks the optional
+recent-window path, attempts Tier 1 replacement, then performs redirect-aware
+Tier 2 replacement before trying Tier 1 claiming and Tier 2 insertion. The
+pressure check is local: an already-redirected bucket is skipped, a
+non-redirected bucket whose occupancy reaches six of eight slots is marked
+redirected and skipped, but another colder candidate bucket may still accept the
+key.
+
+\begin{verbatim}
+Algorithm 1: TieredHive Insert
+
+Insert(k, v):
+  if k is SENTINEL: return FAILED
+
+  if RecentWindowContains(k):
+      RecentWindow[k] <- (k, v)
+      return INSERTED_T2
+
+  if RouteRecentKeysToT2(k):
+      return Tier2InsertOrOverflow(PrimaryT1Bucket(k), k, v)
+
+  if Tier1ReplaceAcrossHashes(k, v):
+      return UPDATED_T1
+
+  if Tier1HasRedirectAcrossHashes(k):
+      if Tier2BucketProbeReplace(k, v):
+          return UPDATED_T2
+
+  redirect_needed <- false
+  if Tier1TryClaimOrMarkHot(k, v, redirect_needed):
+      return INSERTED_T1
+
+  b <- PrimaryT1Bucket(k)
+  return Tier2InsertOrOverflow(b, k, v)
+\end{verbatim}
+
+\subsection{Tier 2 Insert and Stash}
+
+Tier 2 does not probe flat slots globally. It probes a bounded number of
+buckets, default four, and within each bucket performs cooperative replace and
+cooperative slot claim.
+
+\begin{verbatim}
+Algorithm 2: Bucket-Level Tier 2 Insert
+
+Tier2InsertOrOverflow(primary, k, v):
+  start <- T2Hash0(k)
+  for probe in 0 .. TIER2_LINEAR_PROBE_BUCKETS-1:
+      b <- (start + probe) mod |T2|
+
+      if ReplaceExistingKeyInsideBucket(b, k, v):
+          return UPDATED_T2
+
+      if CooperativeClaimSlotInsideBucket(b, k, v):
+          PublishTier2Membership(primary, k)
+          return INSERTED_T2
+
+  if PushToStash(primary, k, v):
+      SetStashFlag(primary)
+      return STASHED
+
+  return FAILED
+\end{verbatim}
+
+\subsection{Lookup Path}
+
+Promotions and stash entries are anchored to the primary Tier 1 bucket computed
+by hash 0. This avoids scanning unrelated Tier 1 metadata after a Tier 1 miss.
+The normal path is Tier 1 first, but an optional recent-window mode can reverse
+the order for recent keys and probe Tier 2 before Tier 1. That path is disabled
+in the core A--C experiments.
+
+\begin{verbatim}
+Algorithm 3: TieredHive Lookup
+
+Lookup(k):
+  if RecentWindowContains(k):
+      return RecentWindowLookup(k)
+
+  if RouteRecentKeysToT2(k):
+      if Tier2BucketProbeLookup(k): return FOUND
+      if StashFlagSet(PrimaryT1Bucket(k)): return StashLookup(k)
+      return MISS
+
+  if PreferT2FirstRecentKey(k):
+      meta <- PrimaryT1Metadata(k)
+      if meta.redirect and FilterMaybePresent(meta, k):
+          if Tier2BucketProbeLookup(k): return FOUND
+      if Tier1LookupAcrossHashes(k): return FOUND
+      if meta.stash: return StashLookup(k)
+      return MISS
+
+  if Tier1LookupAcrossHashes(k): return FOUND
+
+  meta <- PrimaryT1Metadata(k)
+  if meta.redirect and FilterMaybePresent(meta, k):
+      if Tier2BucketProbeLookup(k): return FOUND
+  if meta.stash: return StashLookup(k)
+  return MISS
+\end{verbatim}
+
+\subsection{Delete Path}
+
+Delete scans Tier 1 first. If the key is found, it CASes the packed key-value
+word to EMPTY and restores the slot bit in freeMask. After this Tier 1 delete
+attempt, delete conservatively ORs redirect and stash metadata from all Tier 1
+candidate buckets. If any candidate indicates redirect, delete scans Tier 2's
+bounded probe window and decrements the primary bucket's membership metadata
+after a successful Tier 2 delete. If any candidate indicates stash, it scans the
+corresponding stash bucket(s) and clears the primary stash flag when the primary
+stash count reaches zero. The default two-bit counters are conservative: a
+counter saturated at 3 is sticky under decrement, so churn can leave harmless
+false-positive Tier 2 probes. In the default layout, the delete path clears the
+redirect bit when the filter region becomes empty; in the Bloom/count layout,
+the decrement helper clears the count, Bloom bits, and redirect bit when the
+exact count reaches zero.
+
+\subsection{Predictive Tier 2 Growth}
+
+Predictive resizing is host-side. The implementation keeps an eight-entry
+history of Tier 2 fill ratios and estimates a linear slope. If projected fill
+crosses the danger threshold within a lookahead window, Tier 2 grows before
+saturation.
+
+\begin{verbatim}
+Algorithm 4: Predictive Tier 2 Growth
+
+RecordFill(fill):
+  history[write] <- fill
+  write <- (write + 1) mod 8
+
+ShouldGrow(current, threshold, lookahead):
+  slope <- LinearRegressionSlope(history)
+  if current >= threshold: return true
+  if slope <= 0: return false
+  batches <- (threshold - current) / slope
+  return batches <= lookahead
+\end{verbatim}
+
+The resize amount is the maximum of proportional growth, capacity needed for
+current Tier 2 plus stash occupancy, and 1024 buckets. The host allocates a
+larger Tier 2 table, reinserts existing Tier 2 entries, swaps the device
+pointer, and then attempts to drain stash entries.
+
+\section{Evaluation Methodology}
+
+The evaluation uses YCSB-style GPU microbenchmarks. The phrase YCSB-style is
+intentional: the generator follows familiar A/B/C/D mixes, but the benchmark is
+a GPU hash-table microbenchmark, not a full database YCSB client.
+
+Unless otherwise noted, TieredHive uses table size 20 with Tier 2 ratio 0.05;
+Hive uses table size 23 as the fair-memory baseline; BiggerHive uses table size
+24 as an over-provisioned single-table stress control. The T4 skew sweep uses
+three cold-start repeats, and the main T4/L40S gates use medians over five
+cold-start repeats.
+
+\section{Results}
+
+\subsection{T4 Zipfian Pressure Sweep}
+
+\begin{center}
+\begin{tabular}{|l|l|l|l|}
+\hline
+theta & vs Hive & vs BiggerHive & Interpretation \\
+\hline
+0.0 & 0.655x & 0.557x & uniform negative \\
+0.5 & 0.752x & 0.606x & mild skew negative \\
+0.8 & 0.963x & 0.736x & near Hive parity \\
+0.99 & 1.346x & 0.991x & Hive crossover; slight BiggerHive loss \\
+1.2 & 2.266x & 1.753x & pressure regime \\
+1.5 & 3.090x & 2.366x & strong pressure regime \\
+\hline
+\end{tabular}
+\end{center}
+
+This table is central to the TieredHive story. TieredHive should not be sold as
+a uniform-workload improvement. Around theta=0.99, it becomes positive versus
+fair-memory Hive but is still a slight loss versus BiggerHive. The BiggerHive
+crossover is between theta=0.99 and theta=1.2.
+
+\subsection{Agentic Scratchpad Trace Validation}
+
+We added a local LangGraph shared-scratchpad validation pipeline to test whether
+multi-agent memory access overlaps TieredHive's skewed update-pressure regime.
+Five agents read and update a shared scratchpad across 20 sessions and 20 rounds
+per session. This is not an end-to-end agent-runtime benchmark; it is a
+workload-shape and GPU trace-replay bridge.
+
+The intended agentic-AI scope is narrower than GPU-accelerating every agent
+memory access. One-operation-at-a-time online agent calls are unlikely to
+amortize host/device and launch overheads. The plausible regime is batched,
+concurrent, local, simulation, evaluation, and training-time agent workloads,
+where many memory operations can be grouped and served by GPU-resident data
+structures near the rest of the accelerated pipeline.
+
+\begin{center}
+\begin{tabular}{|l|l|l|l|l|}
+\hline
+Trace & theta & Insert+update & Coord. keys & Decision \\
+\hline
+Natural per-session & 1.215 & 44.2\% & 0.0\% & Partial-go \\
+Natural combined & 1.339 & 44.2\% & 0.0\% & Diagnostic \\
+Scaled-small per-session & 0.818 & 52.0\% & 0.0\% & Boundary \\
+Pressure per-session & 1.314 & 46.8\% & 44.4\% & Sensitivity \\
+\hline
+\end{tabular}
+\end{center}
+
+The natural trace is the headline evidence because it contains no synthetic
+coordination-pressure layer. It lands near the T4 theta=1.2 pressure regime but
+does not pass the full trace-replay gate because its burst factor is below 3x.
+The pressure profile is reported only as a sensitivity test.
+
+We then ran a clean matched-theta T4 validation using YCSB-style workload A at
+theta=1.2, load factors 0.90 and 0.95, and three repeats. TieredHive was
+healthy in both cells, won both cells against both baselines, and achieved
+3.149x median geomean speedup versus Hive and 2.632x versus BiggerHive, with
+worst median speedup versus BiggerHive of 2.521x. The safe interpretation is
+that measured LangGraph scratchpad access shape overlaps a TieredHive-favorable
+regime.
+This supports GPU-resident concurrent data structures as candidate backends for
+batched agent-memory service, trace replay, evaluation rollouts, and local
+multi-agent simulation, not as replacements for ordinary one-at-a-time
+CPU/Python agent orchestration.
+
+We also replayed both the natural per-session trace and the retained combined
+LangGraph trace directly on T4 through TieredHive and Hive replay drivers. For
+the per-session trace, the 1,003-operation trace was repeated 1,024 times per
+replay, yielding 1,027,072 timed operations; the median TieredHive throughput
+was 3,230.27 Mops/s, the median Hive throughput was 1,125.51 Mops/s, and the
+median speedup was 2.832x. For the combined trace, the 20,060-operation trace
+was repeated 64 times, yielding 1,283,840 timed operations; the median speedup
+was 2.812x. TieredHive had zero failed operations in both replay experiments,
+with max stash use of 181 entries for the per-session trace and 98 entries for
+the combined trace. This is direct trace-replay evidence, but not an end-to-end
+agent-runtime benchmark.
+
+As a narrow AI-serving bridge, we also ran a pilot prefix-cache trace in the
+single-tenant, no-eviction setting. This trace models one cold cache where
+shared prefix blocks are inserted once and then reused, rather than stitched
+from independently cold sessions. In that limited setting TieredHive completed
+the T4 replay with zero failed operations and achieved 1.22--1.65x speedup
+over Hive across the tested replay sizes, including 3,249.77 Mops/s versus
+2,215.21 Mops/s for
+\texttt{prefix\_cache\_no\_evict\_v1/scratchpad\_s01.bin} at
+\texttt{repeat\_ops=256}. We do not use the stitched
+multi-session prefix-cache traces as evidence: because they concatenate
+independent cold caches, the same shared prefix blocks are reinserted once per
+session, creating invalid placement pressure and failed operations. A true
+multi-tenant prefix-cache study requires one global shared cache and remains
+future work.
+
+We then ran a device-resident batch sweep against a single-thread
+std::unordered_map CPU replay on the same T4 Colab host. Operations are
+pre-loaded before timing, so this measures backend hash-table throughput under
+batched replay, not one-operation-at-a-time PCIe transfer latency. On the
+original 115-key per-session trace, Hive is below CPU at 1,003 timed operations
+but both GPU backends overtake CPU by 4,012 timed operations; TieredHive remains
+above Hive at all tested batch sizes. On the scaled-small trace, which expands
+the per-session working set to about 1,097 keys and lowers theta to 0.818,
+TieredHive also remains above Hive at all tested sizes, but the margin narrows.
+
+\begin{center}
+\begin{tabular}{|l|l|l|l|}
+\hline
+Trace & Timed ops range & TieredHive/Hive range & Failed ops \\
+\hline
+Original natural & 1,003--1,027,072 & 1.47x--3.71x, plus 2.86x at 1M & 0 \\
+Scaled-small natural & 3,003--768,768 & 1.13x--1.68x & 0 \\
+\hline
+\end{tabular}
+\end{center}
+
+\subsection{Main T4 Gate}
+
+\begin{center}
+\begin{tabular}{|l|l|}
+\hline
+Metric & Result \\
+\hline
+Cells won vs fair-memory Hive & 12/12 \\
+Cells won vs BiggerHive & 12/12 \\
+A--C median geomean vs Hive & 3.22x \\
+A--C median geomean vs BiggerHive & 2.42x \\
+Worst median cell vs BiggerHive & 1.26x \\
+Best median cell vs BiggerHive & 4.96x \\
+Duplicate check & PASS \\
+Failed operations & 0 in all cells \\
+\hline
+\end{tabular}
+\end{center}
+
+\subsection{Growth-Pressure Insert Breakdown}
+
+\begin{center}
+\begin{tabular}{|l|l|l|l|l|l|}
+\hline
+LF & Replace & Claim T1 & Promote T2 & Stash & Mops/s \\
+\hline
+0.70 & 11.20\% & 57.09\% & 31.71\% & 0.00\% & 114.29 \\
+0.80 & 13.48\% & 56.91\% & 29.61\% & 0.00\% & 120.47 \\
+0.90 & 14.28\% & 55.79\% & 29.94\% & 0.00\% & 118.69 \\
+0.95 & 14.21\% & 55.07\% & 30.72\% & 0.00\% & 118.57 \\
+\hline
+\end{tabular}
+\end{center}
+
+This is the cleanest current answer to where insert time goes. In the final
+growth batch, roughly 30\% of insert-side cycles are spent in Tier 2 promotion,
+while stash time remains zero and failed operations are zero.
+
+A five-offset T4 sanity pass supports the stability of this mechanism. At LF
+0.90, Stage C has median 30.01\%, minimum 29.93\%, maximum 34.92\%, and
+last-batch throughput CV below 1\%. At LF 0.95, Stage C has median 30.76\% and
+range 0.142 percentage points. Both rows have zero stash use and zero failed
+operations.
+
+Predictive resize validation shows the static Tier 2 saturation cliff. With
+predictive resizing enabled, failed operations and stash usage remain zero for
+all tested load factors. With predictive resizing disabled, Tier 2 reaches
+100\% load, stash grows from 1.44M to 3.39M entries, and failed operations rise
+from 165 to 22,683. Predictive resizing improves last-batch throughput by
+1.11x--1.14x, at a memory cost of about 102 MiB at LF 0.70--0.80 and about
+211 MiB at LF 0.90--0.95.
+
+\subsection{L40S Scaling}
+
+\begin{center}
+\begin{tabular}{|l|l|l|l|}
+\hline
+Tiered table size & Cells & vs Hive & vs BiggerHive \\
+\hline
+20 & 12/12 & 3.47x & 2.85x \\
+22 & 12/12 & 4.03x & 3.66x \\
+24 & 12/12 & 3.98x & 3.58x \\
+\hline
+\end{tabular}
+\end{center}
+
+\subsection{External Baselines and Negative Results}
+
+\begin{center}
+\begin{tabular}{|l|l|l|}
+\hline
+Workload / baseline & TieredHive result & Interpretation \\
+\hline
+cuCollections static map & 1.00x geomean & parity, not dominance \\
+Lookup-only bridge & 0.53x vs Hive & two-tier lookup overhead hurts \\
+Delete-heavy 0.5:0.3:0.2 & 0.84x vs Hive & delete path not optimized \\
+Join probe sweep & 0.70x--0.97x vs Hive & filter helps but not enough \\
+YCSB-D recent-window & 1.15x vs Hive & useful but trails BiggerHive \\
+\hline
+\end{tabular}
+\end{center}
+
+\section{Discussion}
+
+TieredHive's strongest claim is scoped: it improves high-load, skewed,
+update/read GPU hash-table workloads by redirecting pressured Tier 1 buckets
+into a bounded Tier 2 overflow path and growing Tier 2 before saturation.
+
+The current evidence does not support a universal lookup claim. Lookup-only
+experiments are negative. The metadata filter is real and useful for reducing
+unnecessary Tier 2 probes, especially in miss-heavy join probes, but it is not
+the main cause of YCSB-style A--C speedup. The YCSB-style speedup appears to
+come mainly from pressure routing, reduced displacement work, update locality,
+and predictive Tier 2 sizing.
+
+\section{Related Work}
+
+\textbf{Hive.} Hive is the direct baseline. It uses bucketized storage, compact
+metadata, cooperative tiles, and dynamic resizing for GPU hash-table operations.
+TieredHive preserves the Hive-style common path but changes the high-pressure
+overflow response.
+
+\textbf{SlabHash and dynamic GPU hashing.} SlabHash introduced a dynamic GPU
+hash table based on slab lists and GPU memory allocation. TieredHive remains
+bucketized and metadata-driven rather than allocator-driven.
+
+\textbf{WarpCore and static GPU hashing.} WarpCore provides high-performance
+static GPU hash tables. TieredHive differs by targeting dynamic update pressure
+and by retaining insert/update/delete support in the Hive-style benchmark
+setting.
+
+\textbf{cuCollections.} NVIDIA cuCollections provides production GPU data
+structures including cuco::static_map. TieredHive reaches geomean parity in the
+measured bridge, but does not dominate cuCollections.
+
+\textbf{Horton Tables and metadata-gated probing.} Horton Tables use compact
+metadata to reduce expensive lookups in CPU memory systems. TieredHive similarly
+uses compact metadata, but packs redirect and filter information into Hive's
+existing GPU bucket metadata word.
+
+\textbf{Hierarchical hash tables.} Multi-level and overflow-area hashing are old
+ideas. TieredHive's contribution is the GPU-specific combination of
+pressure-triggered promotion, cooperative bounded Tier 2 probing, compact
+per-bucket metadata, stash fallback, and predictive Tier 2 growth.
+
+\section{Threats to Validity}
+
+\begin{itemize}
+\item The workload is YCSB-style, not a full YCSB database client.
+\item The T4 environment is shared and noisy, so medians are preferred.
+\item L40S is not RTX 4090; it is useful but not an exact reproduction of the
+original Hive hardware.
+\item cuCollections static map does not provide the exact same update semantics.
+\item TieredHive currently loses lookup-only workloads.
+\end{itemize}
+
+\section{Conclusion}
+
+TieredHive is a pressure-specialized extension of Hive for high-load skewed GPU
+hash-table workloads. It adds pressure-triggered Tier 2 promotion, compact
+redirect/filter metadata, stash fallback, and predictive Tier 2 growth. The
+evaluation shows strong wins under the intended pressure regime: on T4,
+high-load Zipfian A--C performance becomes strongly positive at theta=1.2 and
+theta=1.5, reaching 3.090x versus Hive and 2.366x versus BiggerHive at
+theta=1.5. On L40S, TieredHive achieves 3.47x geomean speedup versus Hive and
+2.85x versus BiggerHive at table size 20. The LangGraph scratchpad validation
+adds an application-facing bridge: natural multi-agent scratchpad traces show
+theta=1.215 with a 44.2\% insert/update mix, and a clean matched-theta T4 run
+shows 3.149x median geomean speedup over Hive and 2.632x over BiggerHive;
+direct T4 replay shows 2.832x median speedup over Hive for a natural
+per-session trace and 2.812x for the retained combined trace.
+
+The design is not universally better. Lookup-only, join-probe, and delete-heavy
+mixed workloads remain limitations. This makes the correct paper claim narrower
+but stronger: TieredHive is useful when high-load skew creates local insertion
+or update pressure, and its two-tier path is a targeted response to that
+pressure rather than a replacement for all single-table GPU hashing workloads.
+Direct GPU trace replay of agent memory remains future work.
+
+\begin{thebibliography}{9}
+
+\bibitem{hive}
+J. Ferdous, ``Hive Hash Table: A Warp-Cooperative Dynamically Resizing GPU Hash
+Table,'' 2025.
+
+\bibitem{slabhash}
+S. Ashkiani, M. Farach-Colton, and J. D. Owens, ``A Dynamic Hash Table for the
+GPU,'' IEEE IPDPS, 2018.
+
+\bibitem{warpcore}
+D. Juenger, R. Kobus, A. Mueller, C. Quessada, and P. Sanders, ``WarpCore: A
+Library for Fast Hash Tables on GPUs,'' IEEE HiPC, 2020.
+
+\bibitem{horton}
+A. D. Breslow, D. P. Zhang, J. L. Greathouse, N. Jayasena, and D. M. Tullsen,
+``Horton Tables: Fast Hash Tables for In-Memory Data-Intensive Computing,''
+USENIX ATC, 2016.
+
+\bibitem{cucollections}
+NVIDIA, ``cuCollections: GPU-Accelerated Data Structures,''
+https://github.com/NVIDIA/cuCollections.
+
+\bibitem{warpspeed}
+M. A. Awad, S. Ashkiani, S. D. Porumbescu, M. Farach-Colton, and J. D. Owens,
+``WarpSpeed: GPU Hash Tables at the Speed of Light,'' 2025.
+
+\bibitem{megakv}
+K. Li, J. Zhang, B. Chen, and Y. Peng, ``MegaKV: A Case for GPUs to Maximize the
+Throughput of In-Memory Key-Value Stores,'' PVLDB, 2015.
+
+\bibitem{stadium}
+T. Zhong, Y. Chen, V. Shankar, B. Welton, and J. Shun, ``StadiumHashing:
+Scalable and Flexible Hashing on GPUs,'' PPoPP, 2024.
+
+\end{thebibliography}
+
+\end{document}

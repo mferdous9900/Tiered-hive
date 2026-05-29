@@ -1,0 +1,10 @@
+bin/
+results/
+*.o
+*.d
+*.so
+*.out
+*.log
+__pycache__/
+.DS_Store
+

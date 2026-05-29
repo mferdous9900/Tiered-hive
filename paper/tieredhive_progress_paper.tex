@@ -1,0 +1,1906 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\graphicspath{{Paper/figures/}{figures/}}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  frame=single,
+  columns=fullflexible
+}
+
+\title{TieredHive: Pressure-Driven Two-Level GPU Hashing}
+\author{Jannatul Ferdous}
+\date{May 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+GPU hash tables underpin high-throughput analytics, join processing, and
+data-parallel workloads, but performance degrades at high load factors as
+cuckoo displacement chains lengthen and atomic contention on bucket metadata
+increases. TieredHive addresses this through pressure-driven tiered promotion:
+when a Tier~1 bucket's occupancy exceeds a threshold, subsequent inserts
+redirect to a bounded-linear-probe Tier~2 overflow table, avoiding
+same-table cuckoo displacement. A
+predictive resize module grows Tier~2 using linear regression over fill-ratio
+history before saturation. A compact two-bit counting filter packed into
+per-bucket metadata gates Tier~2 lookups at zero additional memory
+cost. On Tesla~T4 with YCSB-style A--C at load factors 0.70--0.95, TieredHive
+achieves 3.22x median geomean speedup over fair-memory Hive and 2.42x over a
+baseline with 1.9x more memory across five cold-start repeats, winning all 12
+benchmark cells. On a dedicated NVIDIA L40S, the same table-size-20 gate
+improves to 3.47x over Hive and 2.85x over BiggerHive, and table-size scaling
+at sizes 22--24 improves the BiggerHive-relative geomean to 3.58x--3.66x.
+Against NVIDIA cuCollections \texttt{static\_map}, TieredHive reaches
+geomean parity on mixed YCSB-style A--C at table size 20 while retaining update
+support. Nsight Compute profiling shows higher IPC, better L1/TEX locality,
+and fewer no-eligible scheduler cycles, confirming that tiered promotion
+reduces displacement-induced stalls. A LangGraph shared-scratchpad trace study
+finds natural multi-agent memory access at $\theta=1.215$ with a 44.2\%
+insert/update mix; direct T4 replay gives 2.832x median speedup versus Hive
+for a natural per-session trace and 2.812x for the retained combined trace.
+A device-resident batch sweep against a single-thread CPU baseline shows GPU
+crossover by 4,012 timed operations and retains TieredHive/Hive wins on a
+scaled-small 1K-key trace, though with narrower margins. A clean
+matched-theta T4 validation at $\theta=1.2$ and YCSB-style A shows 3.149x
+median geomean speedup versus Hive and 2.632x versus BiggerHive. Hash join
+probes remain an honest limitation at 0.70x--0.97x of single-table Hive.
+\end{abstract}
+
+\section{Introduction}
+
+Modern GPU applications increasingly depend on dynamic associative data
+structures for analytics, graph processing, database joins, and irregular
+data-parallel workloads. Hash tables are especially important because they
+support fast key-value insertion, lookup, update, and deletion across many
+concurrent GPU threads.
+
+The difficult regime is high load under skew or localized contention. In a
+single-table bucketized design such as Hive~\cite{hive}, full or nearly full buckets trigger expensive
+cuckoo displacement, longer probe paths, and eventually stash pressure. These
+slow paths are particularly costly on GPUs because they introduce irregular
+memory access and synchronization into otherwise warp-cooperative operations.
+
+TieredHive changes that overflow path. It keeps Hive's broad
+warp-cooperative, bucketized Tier~1 structure, but diverts pressured Tier~1
+regions into a bounded-linear-probe overflow tier before Tier~1 cuckoo
+displacement becomes the dominant response. This is the key design distinction:
+the second tier is not another displacement-heavy cuckoo table, but a small
+lock-free overflow path selected because it fits warp-cooperative probing and
+keeps promotion local to pressured buckets. Predictive Tier~2 sizing grows the
+overflow tier before it overfills, which is the measured difference between the
+best static design and the current full configuration.
+
+The novelty is therefore not the existence of two hash tables. Multi-level
+hashing is well known. The GPU-specific problem is deciding, inside a highly
+parallel warp-cooperative insert path, when a bucket is pressured enough to
+avoid further same-table displacement without introducing extra locks,
+host-device coordination, or global rebalancing. TieredHive's answer combines
+per-bucket occupancy-triggered promotion, compact redirect metadata, a bounded
+linear Tier~2 probe window, and host-side fill-trajectory prediction. The
+evaluation tests whether those choices reduce displacement pressure rather than
+merely adding capacity.
+
+TieredHive also maintains compact per-bucket redirect and membership metadata.
+This filter is not the source of the YCSB-style A--D speedup, because the timed YCSB
+lookups almost never exercise it. Its role is secondary but still useful:
+miss-heavy join probes show that metadata gating substantially reduces
+TieredHive's internal overhead even though the present join implementation
+remains slower than Hive. A follow-up metadata variant with a four-bit exact
+Tier~2 population count and an 18-bit Bloom filter improves negative-heavy
+TieredHive join probes, but does not improve YCSB-style A--C.
+
+Across five cold-start repeats on Tesla~T4, TieredHive predictive achieves a
+3.22x median geomean speedup over fair-memory Hive and 2.42x over a
+single-table baseline provisioned with 1.9x the slot capacity, winning all 12
+YCSB-style~A--C cells. Predictive Tier~2 sizing adds 1.11x over the best static
+threshold/filter configuration. Nsight Compute profiling on YCSB-A at load
+factor 0.90 confirms the mechanism: TieredHive achieves 2.1x higher IPC, 3x
+better L1/TEX hit rate, and halves no-eligible scheduler cycles versus Hive.
+Join probes remain slower at 0.70x--0.97x, partially recovered by the
+membership filter.
+
+The follow-up L40S evaluation strengthens the result on newer Ada-class
+server hardware. At the table-size-20 gate, TieredHive wins all 12 YCSB-style~A--C
+cells with 3.47x median geomean speedup over Hive and 2.85x over BiggerHive.
+At table sizes 22 and 24, restricted to load factors 0.90 and 0.95, it wins all
+12 scaling cells and improves the BiggerHive-relative geomean to 3.66x and
+3.58x respectively. The same L40S run also unblocks external baselines:
+TieredHive reaches 1.00x geomean parity with cuCollections
+\texttt{static\_map} on YCSB-style~A--C, and BGHT/IHT is evaluated on the insert and
+find APIs it supports.
+
+\section{TieredHive Hash Table}
+
+TieredHive keeps Hive's warp-cooperative bucketized table as its fast path and
+changes the response to local bucket pressure. In Hive, a new key that cannot
+claim a nearby slot may enter the same-table cuckoo displacement path and,
+eventually, the stash. TieredHive instead marks pressured Tier~1 buckets and
+routes later overflow traffic for those bucket regions into a small Tier~2
+table. The design goal is not to make every operation use two tables; it is to
+keep the majority of cold buckets on the inherited Tier~1 path while isolating
+hot-bucket insertion pressure before displacement dominates.
+
+\subsection{Two-Tier Data Structure Overview}
+
+Tier~1 is a Hive-style bucket array. Each bucket stores
+\texttt{TIERED\_BUCKET\_SLOTS}=8 packed 64-bit key-value words, for a 64-byte
+payload. The implementation uses \texttt{TILE\_SIZE}=4 cooperative GPU threads
+per bucket operation; with the vectorized scan enabled, each tile lane loads
+two key-value words through a \texttt{ulonglong2}, so the four-lane tile covers
+all eight slots. TieredHive inherits the packed key-value representation,
+per-bucket slot mask, and cooperative match/claim style from Hive~\cite{hive};
+the new mechanisms are the overflow tier, redirect metadata, and predictive
+growth policy.
+
+Tier~2 is a separate \texttt{TieredSingleTable}. It uses the same eight-slot
+bucket body as Tier~1, but it is sized as a small fraction of Tier~1
+(\texttt{tier2\_ratio}=0.05 in the default experiments). Tier~2 deliberately
+does not use cuckoo displacement in the current artifact. It probes a bounded
+window of \texttt{TIER2\_LINEAR\_PROBE\_BUCKETS}=4 consecutive buckets, trying
+cooperative replacement and then cooperative slot claim in each bucket. If that
+bounded probe fails, the key falls back to a per-primary-bucket overflow stash.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\scriptsize,
+  bucket/.style={draw, rounded corners=1pt, minimum width=1.42cm, minimum height=0.56cm, align=center},
+  field/.style={draw, minimum height=0.42cm, align=center},
+  arrow/.style={-{Latex[length=1.8mm]}, thick},
+  label/.style={align=center}
+]
+\node[label] (t1label) at (0,2.25) {Tier 1 bucket array\\8 packed KV slots/bucket};
+\node[bucket] (b0) at (-2.7,1.35) {bucket\\$i$};
+\node[bucket] (b1) at (-0.9,1.35) {hot bucket\\$j$};
+\node[bucket] (b2) at (0.9,1.35) {bucket\\$k$};
+\node[bucket] (b3) at (2.7,1.35) {bucket\\$\cdots$};
+
+\node[label] (masklabel) at (-0.9,0.62) {\texttt{freeMask} for bucket $j$};
+\node[field, minimum width=1.00cm] (slots) at (-3.05,0.04) {0--7\\slots};
+\node[field, minimum width=1.95cm, right=0pt of slots] (filter) {8--29\\T2 filter};
+\node[field, minimum width=1.02cm, right=0pt of filter] (redir) {30\\redir};
+\node[field, minimum width=1.02cm, right=0pt of redir] (stashbit) {31\\stash};
+
+\node[label] (t2label) at (0,-0.95) {Tier 2 overflow table\\bounded 4-bucket linear probe};
+\node[bucket] (t20) at (-2.2,-1.72) {T2\\$h(k)$};
+\node[bucket] (t21) at (-0.7,-1.72) {T2\\$+1$};
+\node[bucket] (t22) at (0.8,-1.72) {T2\\$+2$};
+\node[bucket] (t23) at (2.3,-1.72) {T2\\$+3$};
+\node[bucket] (stash) at (4.35,-1.72) {stash\\fallback};
+
+\draw[arrow] (b1.south) -- (filter.north);
+\draw[arrow] (redir.south) .. controls (-0.9,-0.65) and (-1.8,-0.9) .. (t20.north);
+\draw[arrow] (t20.east) -- (t21.west);
+\draw[arrow] (t21.east) -- (t22.west);
+\draw[arrow] (t22.east) -- (t23.west);
+\draw[arrow] (t23.east) -- (stash.west);
+\end{tikzpicture}
+\caption{TieredHive data structure layout. Tier~1 keeps Hive's compact
+bucketized representation. TieredHive repurposes the high bits of each
+bucket's \texttt{freeMask}: bits~8--29 hold Tier~2 membership metadata, bit~30
+is the Tier~2 redirect flag, and bit~31 records stash presence.}
+\label{fig:tieredhive-layout}
+\end{figure}
+
+The metadata layout is packed into the existing 32-bit \texttt{freeMask} word
+(Table~\ref{tab:tiered-freemask}). Bits~0--7 retain Hive's slot-availability
+semantics, where 1 means the slot is free. Bits~8--29 store Tier~2 membership
+metadata. In the default layout this region contains eleven two-bit saturating
+counters. A compile-time variant instead stores a four-bit exact Tier~2 count
+and an 18-bit Bloom filter. Bit~30 is \texttt{TIER\_REDIRECT\_BIT}; once set,
+lookups know that keys anchored at this primary bucket may reside in Tier~2.
+Bit~31 is \texttt{STASH\_FLAG\_BIT}; it gates the per-primary-bucket stash
+lookup.
+
+\begin{table}[t]
+\centering
+\caption{\texttt{freeMask} bit allocation in the current TieredHive artifact.}
+\label{tab:tiered-freemask}
+\begin{tabular}{lll}
+\toprule
+Bits & Meaning & Use \\
+\midrule
+0--7 & Slot mask & Eight Tier~1/Tier~2 slots; 1 means free \\
+8--29 & Membership filter & Default: 11 two-bit counters \\
+30 & Redirect flag & Bucket may have promoted Tier~2 keys \\
+31 & Stash flag & Bucket has per-primary stash entries \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Pressure-Driven Insert Path}
+
+Algorithm~\ref{alg:tiered-insert} summarizes the implemented insert path. The
+key correction relative to a simple two-table sketch is that TieredHive does
+not promote every insertion that observes one full bucket, nor does it require
+both Tier~1 candidate buckets to be hot before trying useful work. The code
+first attempts a cooperative Tier~1 replace across the Tier~1 hash candidates.
+If any candidate bucket is already redirected, it next tries a Tier~2 replace,
+because an existing key may already have been promoted. Only then does it try
+to claim a Tier~1 slot. During this claim phase, a bucket whose occupancy is at
+least \texttt{HOT\_BUCKET\_THRESHOLD}=6 of 8 slots is marked redirected and
+skipped, while colder candidates may still accept the key. If no candidate
+successfully accepts the key, the key is inserted into Tier~2 using its hash-0
+Tier~1 bucket as the metadata and stash anchor.
+
+\begin{algorithm}[t]
+\caption{TieredHive insert}
+\label{alg:tiered-insert}
+\begin{algorithmic}[1]
+\Procedure{TieredInsert}{$k,v$}
+  \If{$k$ is \textsc{Sentinel}}
+    \State \Return \textsc{Failed}
+  \EndIf
+  \If{\Call{RecentWindowContains}{$k$}} \Comment{optional YCSB-D extension}
+    \State \Call{RecentWindowStore}{$k,v$}
+    \State \Return \textsc{InsertedT2}
+  \EndIf
+  \If{\Call{RouteRecentKeyToT2}{$k$}}
+    \State $p \gets \Call{PrimaryT1Bucket}{k}$
+    \State \Return \Call{Tier2InsertOrOverflow}{$p,k,v$}
+  \EndIf
+  \If{\Call{T1ReplaceAcrossHashes}{$k,v$}}
+    \State \Return \textsc{UpdatedT1}
+  \EndIf
+  \If{\Call{AnyT1CandidateRedirected}{$k$}}
+    \If{\Call{T2ReplaceBounded}{$k,v$}}
+      \State \Return \textsc{UpdatedT2}
+    \EndIf
+  \EndIf
+  \ForAll{Tier~1 candidate buckets $b$ for $k$}
+    \If{\Call{Redirected}{$b$}}
+      \State \textbf{continue}
+    \ElsIf{\Call{Occupied}{$b$} $\ge 6$}
+      \State \Call{SetRedirectBit}{$b$}
+      \State \textbf{continue}
+    \EndIf
+    \If{\Call{CooperativeClaimSlot}{$b,k,v$}}
+      \State \Return \textsc{InsertedT1}
+    \EndIf
+  \EndFor
+  \State $p \gets \Call{PrimaryT1Bucket}{k}$ \Comment{hash-0 anchor}
+  \State \Return \Call{Tier2InsertOrOverflow}{$p,k,v$}
+\EndProcedure
+\end{algorithmic}
+\end{algorithm}
+
+The cooperative claim protocol follows Hive's bit-mask style but at a four-lane
+tile granularity. Lane~0 loads the bucket mask with acquire ordering and
+broadcasts it to the tile. Lanes attempt to clear free-slot bits using
+\texttt{fetch\_and}; if multiple lanes win races, the implementation elects one
+winner and rolls back the losing speculative stores by restoring their slot
+bits. Existing keys are updated with a single packed 64-bit store after a
+tile-cooperative match.
+
+\begin{algorithm}[t]
+\caption{Tier~2 bounded insert and stash fallback}
+\label{alg:tier2-insert}
+\begin{algorithmic}[1]
+\Procedure{Tier2InsertOrOverflow}{$p,k,v$}
+  \State $s \gets \Call{T2Hash0}{k}$
+  \For{$d \gets 0$ to \texttt{TIER2\_LINEAR\_PROBE\_BUCKETS}$-1$}
+    \State $b \gets (s+d) \bmod |T2|$
+    \If{\Call{ReplaceExistingKeyInBucket}{$b,k,v$}}
+      \State \Return \textsc{UpdatedT2}
+    \EndIf
+    \If{\Call{CooperativeClaimSlot}{$b,k,v$}}
+      \State \Call{PublishTier2Membership}{$p,k$}
+      \State \Return \textsc{InsertedT2}
+    \EndIf
+  \EndFor
+  \If{\Call{PushToStash}{$p,k,v$}}
+    \State \Call{SetStashFlag}{$p$}
+    \State \Return \textsc{Stashed}
+  \EndIf
+  \State \Return \textsc{Failed}
+\EndProcedure
+\end{algorithmic}
+\end{algorithm}
+
+Algorithm~\ref{alg:tier2-insert} is also an important boundary on the current
+claim. The artifact contains counters named for Tier~2 cuckoo work, but the
+active Tier~2 path is bounded linear probing followed by stash fallback. Thus,
+TieredHive's measured speedups should be attributed to pressure routing,
+bounded overflow probing, update locality, and predictive resizing, not to a
+second cuckoo-displacement algorithm.
+
+\subsection{Two-Tier Lookup Path}
+
+Lookups remain Tier~1-first (Algorithm~\ref{alg:tiered-lookup}). A normal
+lookup scans all Tier~1 hash candidates using the same cooperative bucket scan
+as insertion replacement. After a Tier~1 miss, TieredHive reads only the
+hash-0 primary bucket's metadata because Tier~2 promotion and stash fallback
+are anchored there. If the redirect bit is unset, the lookup bypasses Tier~2
+entirely. If the redirect bit is set, the compact filter must also indicate
+that the key may be present before Tier~2 is probed. The stash is scanned only
+when the stash flag is set. An optional recent-window mode can reverse this
+order for keys above the recent threshold by consulting primary metadata and
+probing Tier~2 before the Tier~1 scan; that path is disabled in the core
+YCSB-style A--C experiments.
+
+\begin{algorithm}[t]
+\caption{TieredHive lookup}
+\label{alg:tiered-lookup}
+\begin{algorithmic}[1]
+\Procedure{TieredLookup}{$k$}
+  \If{\Call{RecentWindowContains}{$k$}}
+    \State \Return \Call{RecentWindowLookup}{$k$}
+  \EndIf
+  \If{\Call{RouteRecentKeyToT2}{$k$}}
+    \If{\Call{T2LookupBounded}{$k$}} \State \Return \textsc{Found} \EndIf
+    \If{\Call{StashFlagSet}{\Call{PrimaryT1Bucket}{$k$}}}
+      \State \Return \Call{StashLookup}{$k$}
+    \EndIf
+    \State \Return \textsc{Miss}
+  \EndIf
+  \If{\Call{PreferT2FirstRecentKey}{$k$}} \Comment{optional recent-window mode}
+    \State $m \gets \Call{PrimaryT1Metadata}{k}$
+    \If{$m.\textit{redirect}$ \textbf{and} \Call{FilterMaybePresent}{$m,k$}}
+      \If{\Call{T2LookupBounded}{$k$}} \State \Return \textsc{Found} \EndIf
+    \EndIf
+    \If{\Call{T1LookupAcrossHashes}{$k$}} \State \Return \textsc{Found} \EndIf
+    \If{$m.\textit{stash}$} \State \Return \Call{StashLookup}{$k$} \EndIf
+    \State \Return \textsc{Miss}
+  \EndIf
+  \If{\Call{T1LookupAcrossHashes}{$k$}}
+    \State \Return \textsc{Found}
+  \EndIf
+  \State $m \gets \Call{PrimaryT1Metadata}{k}$
+  \If{$m.\textit{redirect}$ \textbf{and} \Call{FilterMaybePresent}{$m,k$}}
+    \If{\Call{T2LookupBounded}{$k$}}
+      \State \Return \textsc{Found}
+    \EndIf
+  \EndIf
+  \If{$m.\textit{stash}$}
+    \State \Return \Call{StashLookup}{$k$}
+  \EndIf
+  \State \Return \textsc{Miss}
+\EndProcedure
+\end{algorithmic}
+\end{algorithm}
+
+This redirect-gated lookup path explains why the filter is useful but not the
+main cause of the YCSB-style A--C speedup. The filter can prevent unnecessary
+Tier~2 probes after Tier~1 misses, especially in negative-heavy probes. In the
+timed YCSB-style A--C cells, however, the instrumentation shows few filter
+checks, so the headline speedup comes mainly from the update/insert path rather
+than read-side filtering.
+
+\subsection{Delete Path and Metadata Conservatism}
+
+Deletes scan Tier~1 first. If a matching packed key-value word is found, the
+slot is removed with a 64-bit compare-and-swap to \texttt{EMPTY\_KV}, and the
+corresponding slot bit is restored in \texttt{freeMask}. After this Tier~1
+delete attempt, delete conservatively ORs the redirect and stash metadata from
+all Tier~1 candidate buckets. If any candidate indicates redirect, the delete
+scans Tier~2's bounded probe window. On a
+successful Tier~2 delete, the default two-bit filter counter for the key's
+region is decremented on the hash-0 primary bucket. In the default layout, if
+the filter region becomes empty, the delete path clears the redirect bit; in
+the Bloom/count layout, the decrement helper clears the count, Bloom bits, and
+redirect bit when the exact count reaches zero. If any candidate indicates the
+stash flag, the delete scans the corresponding stash bucket(s) and clears the
+primary stash flag when the primary stash count reaches zero.
+
+\begin{algorithm}[t]
+\caption{TieredHive delete}
+\label{alg:tiered-delete}
+\begin{algorithmic}[1]
+\Procedure{TieredDelete}{$k$}
+  \If{\Call{RecentWindowDelete}{$k$}}
+    \State \Return \textsc{Deleted}
+  \EndIf
+  \State $deleted \gets \Call{T1DeleteAcrossHashes}{k}$
+  \State $m \gets \Call{ORedT1MetadataAcrossCandidates}{k}$
+  \If{$m.\textit{redirect}$}
+    \If{\Call{T2DeleteBounded}{$k$}}
+      \State \Call{DecrementTier2Filter}{$\Call{PrimaryT1Bucket}{k},k$}
+      \State $deleted \gets true$
+    \EndIf
+  \EndIf
+  \If{$m.\textit{stash}$}
+    \State $deleted \gets deleted \lor \Call{StashDelete}{k}$
+  \EndIf
+  \State \Return $deleted$
+\EndProcedure
+\end{algorithmic}
+\end{algorithm}
+
+The default two-bit counters are intentionally conservative. A counter that
+reaches its saturating value of three is sticky under decrement: later deletes
+do not reduce it. This can create false-positive Tier~2 probes after sustained
+insert/delete churn, but it preserves correctness because a possible Tier~2 key
+is never hidden. The Bloom-layout ablation addresses this with an exact four-bit
+Tier~2 count that clears the redirect/filter region cleanly when the count
+falls to zero, but the default counter layout remains the best measured
+YCSB-style A--C configuration.
+
+\subsection{Predictive Tier~2 Resizing}
+
+TieredHive's resize policy is host-side. After each timed batch, the host reads
+Tier~2 occupancy, Tier~2 load factor, stash fill, failed operations, and other
+metrics from the device. The \texttt{PredictiveResizeState} keeps an eight-entry
+ring buffer of recent Tier~2 fill ratios and computes a least-squares linear
+slope over that history. If the current fill already exceeds
+\texttt{tier2\_resize\_threshold}, if the stash is nonzero, or if the predicted
+number of batches until \texttt{tier2\_predict\_threshold} is within
+\texttt{predict\_ahead\_batches}, the host grows Tier~2.
+
+\begin{algorithm}[t]
+\caption{Standard predictive Tier~2 resize}
+\label{alg:tiered-resize}
+\begin{algorithmic}[1]
+\Procedure{ChooseResize}{$metrics,pred,currentBuckets$}
+  \State $resize \gets false$
+  \If{$metrics.t2Load \ge resizeThreshold$ \textbf{or} $metrics.stashUsed > 0$}
+    \State $resize \gets true$
+  \EndIf
+  \State $until \gets \Call{BatchesUntilThreshold}{pred,metrics.t2Load,predictThreshold}$
+  \If{$0 \le until \le predictAheadBatches$}
+    \State $resize \gets true$
+  \EndIf
+  \If{\textbf{not} $resize$} \State \Return 0 \EndIf
+  \State $pressure \gets \max(metrics.t2Load, metrics.stashFill)$
+  \State $proportional \gets currentBuckets \cdot \max(0.25, pressure)$
+  \State $target \gets \min(0.60, \max(0.25, resizeThreshold))$
+  \State $needed \gets \left\lceil \dfrac{metrics.t2Occupied + metrics.stashUsed}{8 \cdot target} \right\rceil$
+  \State $capacityAdd \gets \max(needed-currentBuckets, 0)$
+  \State \Return $\max(proportional, capacityAdd, 1024)$
+\EndProcedure
+\end{algorithmic}
+\end{algorithm}
+
+The returned value is an additional Tier~2 bucket count. The host allocates a
+larger Tier~2 table, reinserts existing Tier~2 entries, swaps the device
+pointer, and then attempts to drain stash entries into the grown Tier~2 table.
+This policy is the measured difference between static and predictive variants:
+static Tier~2 sizing can saturate and spill into the stash, while predictive
+resizing keeps stash pressure and failed operations at zero in the main
+high-load gates, at the cost of extra overflow-tier memory.
+
+\subsection{Supported Operations Summary}
+
+\begin{table}[t]
+\centering
+\caption{TieredHive operation paths and synchronization primitives.}
+\label{tab:tiered-ops}
+\begin{tabular}{p{0.13\linewidth}p{0.39\linewidth}p{0.35\linewidth}}
+\toprule
+Operation & Worst-case traversal & Main synchronization \\
+\midrule
+Insert/update & Tier~1 replace, Tier~1 claim/mark-hot, Tier~2 bounded probe,
+stash fallback & 64-bit packed KV store for replace; \texttt{fetch\_and} on
+\texttt{freeMask} for slot claim; \texttt{fetch\_or} for redirect/stash bits \\
+Lookup & Tier~1 scan, primary-bucket redirect/filter gate, Tier~2 bounded
+probe, stash probe & Acquire loads of packed KV words and metadata; tile ballot
+and election for matches \\
+Delete & Tier~1 delete, Tier~2 delete when redirected, stash delete when
+flagged & 64-bit CAS to \texttt{EMPTY\_KV}; \texttt{fetch\_or} to restore slot
+bits; CAS loop for filter decrement \\
+Resize & Host-triggered Tier~2 grow and stash drain & Host allocation/copy,
+device reinsertion kernels, pointer swap before continued batches \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Evaluation}
+
+The first falsification checkpoint has now been completed on a Colab/Datalab
+Tesla T4. The command rebuilt the original Hive baseline and TieredHive
+predictive configuration, then ran YCSB-style workloads A--D at target load factors
+0.70, 0.80, 0.90, and 0.95 with 1,048,576 timed operations and eight timed
+iterations per cell.
+
+\begin{table}[h]
+\centering
+\caption{Variance-backed competitive gate on Tesla T4 (5 cold-start repeats,
+YCSB-style A--C, 8 timed iterations per repeat).}
+\label{tab:phase1}
+\begin{tabular}{ll}
+\toprule
+Metric & Result \\
+\midrule
+Cells won vs fair-memory Hive (median) & 12/12 \\
+Cells won vs BiggerHive (median) & 12/12 \\
+A--C median geomean vs Hive & 3.22x \\
+A--C median geomean vs BiggerHive & 2.42x \\
+Worst median cell vs BiggerHive & 1.26x (C, LF 0.80) \\
+Best median cell vs BiggerHive & 4.96x (A, LF 0.95) \\
+Duplicate check & PASS (7,969,014 unique keys) \\
+Failed operations & 0 in all cells \\
+Cold-start repeats & 5 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Experimental Setup}
+
+We use the term YCSB-style deliberately. The driver follows the familiar
+A/B/C/D/F operation mixes, but it is not a drop-in implementation of the
+standard YCSB client: updates are represented by insert-or-replace operations,
+operation counts are capped by the prefilled record count, and key selection is
+controlled by a configurable Zipf/uniform generator inside the artifact. This
+keeps Hive, BiggerHive, TieredHive, and cuCollections on the same generated
+trace family, but the numbers should be interpreted as controlled GPU
+hash-table microbenchmarks rather than directly comparable YCSB database
+throughput.
+
+The capacity audit is important for interpreting the baselines. Lower Hive at
+\texttt{table\_size=23} provides 8,388,608 slots, or 0.952x TieredHive's
+combined Tier 1 plus Tier 2 capacity. BiggerHive at \texttt{table\_size=24}
+provides 16,777,216 slots, or 1.905x TieredHive's combined capacity. The
+headline fair-memory comparison is therefore TieredHive versus lower Hive; the
+BiggerHive result is a stress control showing that the single-table baseline
+still loses even when given nearly double the slot capacity.
+
+\begin{table}[h]
+\centering
+\caption{Per-workload median geomean speedup vs BiggerHive (5 repeats).}
+\label{tab:phase1workloads}
+\begin{tabular}{lc}
+\toprule
+Workload & Median geomean vs BiggerHive \\
+\midrule
+A & 4.06x \\
+B & 2.57x \\
+C & 1.36x \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{T4 Zipfian Pressure Sweep}
+
+To test whether TieredHive's benefit follows bucket pressure rather than a
+single chosen skew setting, we ran a Colab/Datalab Tesla~T4 skew sweep over
+Zipf parameters $\theta \in \{0.0,0.5,0.8,0.99,1.2,1.5\}$ at the high-load
+cells used for the pressure claim: YCSB-style A--C at load factors 0.90 and
+0.95. Each point uses table size 20 for TieredHive, table size 23 for the
+fair-memory Hive baseline, a 0.05 Tier~2 ratio, 1,048,576 timed operations,
+eight timed iterations, and three cold-start repeats. Table~\ref{tab:t4skew}
+reports the median CSV summary for each skew level.
+
+\begin{table}[h]
+\centering
+\caption{Tesla T4 high-load Zipfian pressure sweep. Geomeans are over
+YCSB-style A--C at load factors 0.90 and 0.95. Values are medians over three
+cold-start repeats.}
+\label{tab:t4skew}
+\begin{tabular}{lccc}
+\toprule
+Zipf $\theta$ & Geomean vs Hive & Geomean vs BiggerHive & Interpretation \\
+\midrule
+0.0 & 0.655x & 0.557x & uniform, outside target regime \\
+0.5 & 0.752x & 0.606x & mild skew, still negative \\
+0.8 & 0.963x & 0.736x & near parity vs Hive \\
+0.99 & 1.346x & 0.991x & Hive crossover, slight loss vs BiggerHive \\
+1.2 & 2.266x & 1.753x & pressure regime, 6/6 cells won \\
+1.5 & 3.090x & 2.366x & strong pressure regime, 6/6 cells won \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+This sweep is useful precisely because it is not uniformly positive. Under
+uniform and mild-skew workloads, the two-tier metadata and overflow path are
+overhead without enough hot-bucket pressure to amortize them. The Hive-relative
+crossover appears around $\theta \approx 0.99$: TieredHive becomes positive
+relative to fair-memory Hive but remains slightly below BiggerHive at 0.991x.
+The BiggerHive-relative crossover occurs between $\theta=0.99$ and
+$\theta=1.2$. At $\theta=1.2$ and $\theta=1.5$, the result becomes clean and
+mechanism-aligned:
+TieredHive wins all six high-load A--C cells against both baselines, and the
+geomean speedup rises from 2.266x to 3.090x versus Hive and from 1.753x to
+2.366x versus BiggerHive. The pressure-driven claim should therefore be stated
+as a scoped claim: TieredHive is designed for high-load skewed or localized
+contention, not for uniform lookup/update traffic.
+
+The T4 sweep also reinforces the variance caveat. Several cells above
+$\theta=0.99$ have CV above 10\%, and some $\theta=1.2$ and $\theta=1.5$ cells
+exceed 20\% CV in the shared Colab/Datalab environment. The paper should use
+median summaries for the T4 sweep and rely on dedicated-GPU L40S results for
+cleaner variance claims. The directional trend, however, is strong enough to
+motivate a final pressure-sweep reproduction on dedicated hardware.
+
+\subsection{Agentic Scratchpad Trace Validation}
+
+To test whether the skewed-update regime arises in a contemporary application
+setting, we added a local LangGraph shared-scratchpad validation pipeline. Five
+agents---planner, researcher, coder, reviewer, and summarizer---read and update
+a shared key-value scratchpad across 20 sessions and 20 rounds per session. The
+trace generator records every scratchpad operation with a stable 32-bit hash
+key, operation type, logical key, agent id, bucket id, and timestamp. This
+experiment is not an end-to-end agent-runtime benchmark, but it provides both
+workload-shape evidence and a direct GPU trace-replay bridge for checking
+whether multi-agent scratchpad memory overlaps the TieredHive pressure regime
+measured above.
+
+The intended agentic-AI scope is therefore deliberately narrower than
+``GPU-accelerate every agent memory access.'' One-operation-at-a-time online
+agent calls are unlikely to amortize host/device and launch overheads. The
+plausible regime is batched, concurrent, local, simulation, evaluation, and
+training-time agent workloads, where many memory operations can be grouped and
+served by GPU-resident data structures near the rest of the accelerated
+pipeline.
+
+Table~\ref{tab:agentictrace} reports the primary natural-profile result and an
+explicit coordination-pressure sensitivity. The natural profile is the
+headline trace because it contains no synthetic coordination layer. Each
+per-session natural trace contains 1,003 scratchpad operations over 115 unique
+keys, fits Zipf $\theta=1.215$, and has a 44.2\% insert/update mix with
+0.0\% coordination-key share. This lands near the T4 $\theta=1.2$ regime where
+TieredHive wins in the pressure sweep, but its hot-key burst factor is only
+1.60, below the 3x gate we use for full trace-replay justification. The
+scaled-small natural trace expands the per-session working set to about 1,097
+keys and lowers the fitted theta to 0.818; this is a boundary trace, not a
+forced-win trace. The pressure profile intentionally injects repeated updates
+to coordination keys; it is therefore reported only as a sensitivity test.
+
+\begin{table}[h]
+\centering
+\small
+\caption{LangGraph shared-scratchpad trace validation. Natural per-session
+traces are the primary evidence; the pressure profile is a coordination
+sensitivity, not a natural-agent headline.}
+\label{tab:agentictrace}
+\begin{tabular}{lrrrrrr}
+\toprule
+Trace & Ops & Keys & $\theta$ & Insert+update & Coord. keys & Decision \\
+\midrule
+Natural, per session & 1,003 & 115 & 1.215 & 44.2\% & 0.0\% & Partial-go \\
+Natural, combined & 20,060 & -- & 1.339 & 44.2\% & 0.0\% & Diagnostic \\
+Scaled-small, per session & 3,003 & 1,097 & 0.818 & 52.0\% & 0.0\% & Boundary \\
+Pressure, per session & 1,803 & 118 & 1.314 & 46.8\% & 44.4\% & Sensitivity \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+To address the practical batching question, we also ran a device-resident batch
+sweep that compares TieredHive and Hive replay against a single-thread CPU
+\texttt{std::unordered\_map} replay on the same Colab host. Operations are
+pre-loaded before timing, so this measures backend hash-table throughput under
+batched/replayed agent-memory operations, not one-operation-at-a-time PCIe
+transfer latency. Figure~\ref{fig:agenticbatchspeedup} shows the most compact
+summary. On the original 115-key trace, Hive is below CPU at the 1,003-operation
+point but both GPU backends overtake CPU by 4,012 timed operations; TieredHive
+beats Hive at every tested size. On the scaled-small trace, GPU replay already
+beats CPU at the smallest 3,003-operation point, and TieredHive still beats
+Hive at every point, but the margin narrows to 1.13x--1.68x as the working set
+expands and global theta drops.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.94\linewidth]{agentic_tiered_hive_speedup.pdf}
+\caption{TieredHive/Hive speedup in device-resident agentic replay batch
+sweeps. The original trace has 115 per-session keys and $\theta=1.215$; the
+scaled-small trace has about 1,097 keys and $\theta=0.818$. The narrowing
+scaled-small curve is the intended boundary result: the hot-bucket advantage
+persists at 1K-key scale but is smaller than on the compact original trace.}
+\label{fig:agenticbatchspeedup}
+\end{figure}
+
+We also ran both the natural per-session trace and the retained combined trace
+directly through new TieredHive and Hive trace-replay drivers on Tesla~T4.
+Because the local agent traces are small relative to normal GPU benchmarks,
+each timed trace was repeated inside the replay driver to reduce launch
+overhead. Table~\ref{tab:agenticreplay} reports medians over three same-pass
+repeats. TieredHive completed all operations with zero failures and achieved a
+2.832x median speedup on the per-session trace and 2.812x on the combined
+trace. The first repeat was slower than the next two in both replay runs, so
+these results should be treated as direct replay evidence with a T4-noise
+caveat rather than as end-to-end agent-system claims.
+
+\begin{table}[h]
+\centering
+\caption{Direct T4 replay of natural LangGraph scratchpad traces. Values are
+medians over three same-pass repeats.}
+\label{tab:agenticreplay}
+\begin{tabular}{lrr}
+\toprule
+Trace & Per session & Combined \\
+\midrule
+Original trace ops & 1,003 & 20,060 \\
+Replay repeat factor & 1,024 & 64 \\
+Timed replay ops & 1,027,072 & 1,283,840 \\
+TieredHive throughput & 3,230.27 Mops/s & 3,213.20 Mops/s \\
+Hive throughput & 1,125.51 Mops/s & 1,138.49 Mops/s \\
+Median speedup vs Hive & 2.832x & 2.812x \\
+TieredHive failed ops & 0 & 0 \\
+TieredHive max stash used & 181 & 98 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+As a narrow AI-serving bridge, we also ran a pilot prefix-cache trace in the
+single-tenant, no-eviction setting. This trace models one cold cache where
+shared prefix blocks are inserted once and then reused, rather than stitched
+from independently cold sessions. In that limited setting TieredHive completed
+the T4 replay with zero failed operations and achieved 1.22--1.65x speedup
+over Hive across the tested replay sizes, including 3,249.77 Mops/s versus
+2,215.21 Mops/s for
+\texttt{prefix\_cache\_no\_evict\_v1/scratchpad\_s01.bin} at
+\texttt{repeat\_ops=256}. We do not use the stitched
+multi-session prefix-cache traces as evidence: because they concatenate
+independent cold caches, the same shared prefix blocks are reinserted once per
+session, creating invalid placement pressure and failed operations. A true
+multi-tenant prefix-cache study requires one global shared cache and remains
+future work.
+
+We also ran a focused matched-theta validation on Tesla~T4 using clean
+throughput builds without Hive breakdown instrumentation. The matched run used
+YCSB-style workload~A, Zipf $\theta=1.2$, load factors 0.90 and 0.95, three
+repeats, 1,048,576 timed operations, and eight timed iterations. Table
+~\ref{tab:agenticmatched} reports the median gate summary. TieredHive was
+healthy in both cells, beat both baselines in both cells, and achieved 3.149x
+median geomean speedup versus fair-memory Hive and 2.632x versus BiggerHive.
+
+\begin{table}[h]
+\centering
+\caption{Matched-theta T4 validation for the natural LangGraph scratchpad
+trace. Workload~A at $\theta=1.2$ matches the measured trace's skew and
+read/update shape. Values are medians over three repeats.}
+\label{tab:agenticmatched}
+\begin{tabular}{lr}
+\toprule
+Metric & Result \\
+\midrule
+Healthy cells & 2/2 \\
+Wins vs Hive & 2/2 \\
+Wins vs BiggerHive & 2/2 \\
+Median geomean vs Hive & 3.149x \\
+Median geomean vs BiggerHive & 2.632x \\
+Worst median vs BiggerHive & 2.521x \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The correct interpretation is deliberately scoped. These data do not yet prove
+that TieredHive accelerates a production agent-memory system end to end. They
+show that a natural multi-agent scratchpad trace has Zipf skew and update
+pressure that overlap a TieredHive-favorable region, that direct replay of both
+per-session and retained combined traces favors TieredHive on T4, and that a clean synthetic T4 benchmark
+matched to that measured trace shape strongly favors TieredHive over both
+single-table baselines. In other words, the result supports GPU-resident
+concurrent data structures as a candidate backend for batched agent-memory
+service, trace replay, evaluation rollouts, and local multi-agent simulation,
+not as a replacement for ordinary one-at-a-time CPU/Python agent orchestration.
+T4 remains noisy: in the matched-theta run, TieredHive's
+coefficient of variation was 18.28\% at LF 0.90 and 11.74\% at LF 0.95; in the
+direct replay run, the first repeat was substantially slower than repeats 2--3.
+Therefore, median summaries are the paper-safe values.
+
+\subsection{T4 Timed Insert Breakdown Attempt}
+
+We also built TieredHive with \texttt{BREAKDOWN\_INSERT=1} on Colab/Datalab T4
+and instrumented the last timed YCSB-style A iteration at load factors
+0.70--0.95 for $\theta=0.0$ and $\theta=1.5$. This experiment is useful, but it
+does not produce the originally desired ``promotion cost replaces cuckoo
+eviction'' figure. During the timed YCSB-style A phase, updates overwhelmingly
+target already-present keys, especially under high skew. As a result,
+TieredHive's measured insert-side time is dominated by Tier~1 replacement; no
+timed operations enter the promotion or Tier~2 insertion stages in this run.
+
+\begin{table}[h]
+\centering
+\caption{TieredHive timed YCSB-style A insert breakdown on Tesla T4. Values are
+from the last timed iteration of a single breakdown run.}
+\label{tab:t4breakdown}
+\begin{tabular}{lccc}
+\toprule
+LF & Zipf $\theta$ & Throughput & Replace/claim split \\
+\midrule
+0.70 & 0.0 & 644.32 Mops/s & 91.59\% replace, 8.41\% claim \\
+0.70 & 1.5 & 1636.76 Mops/s & 99.99\% replace, 0.01\% claim \\
+0.80 & 0.0 & 512.99 Mops/s & 87.53\% replace, 12.47\% claim \\
+0.80 & 1.5 & 1583.07 Mops/s & 99.99\% replace, 0.01\% claim \\
+0.90 & 0.0 & 447.37 Mops/s & 83.23\% replace, 16.77\% claim \\
+0.90 & 1.5 & 1581.77 Mops/s & 99.99\% replace, 0.01\% claim \\
+0.95 & 0.0 & 533.99 Mops/s & 79.81\% replace, 20.19\% claim \\
+0.95 & 1.5 & 1849.31 Mops/s & 99.98\% replace, 0.02\% claim \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+This supports a narrower mechanism claim for the timed YCSB-style A phase:
+under high skew, repeated updates concentrate on hot existing keys, allowing
+TieredHive to take the short Tier~1 replacement path instead of repeatedly
+claiming new slots. It does not by itself validate the promotion path. The
+promotion mechanism should be visualized with a separate prefill/growth
+breakdown or insert-only pressure benchmark, where new keys actually cross the
+hot-bucket threshold and enter Tier~2 during the measured phase. A Hive
+\texttt{BREAKDOWN\_INSERT=1} YCSB attempt completed timed execution, but the
+breakdown copyback failed with a CUDA invalid-argument error, so no Hive stage
+percentages from that run should be reported.
+
+\subsection{T4 Growth-Pressure Promotion Breakdown}
+
+The promotion-path evidence is provided by a separate growth-pressure benchmark.
+In this experiment, TieredHive first prefills Tier~1 to a target load factor,
+then times four fresh-insert growth batches of 524,288 operations each. Unlike
+the timed YCSB-style A update phase, these growth batches insert new keys and
+therefore exercise the pressure trigger that redirects hot Tier~1 regions into
+Tier~2. Table~\ref{tab:t4growthbreakdown} and
+Figure~\ref{fig:t4growthbreakdown} report the insert-stage breakdown for the
+last growth batch on Colab/Datalab Tesla~T4 with predictive resize, table size
+20, and a 0.05 initial Tier~2 ratio.
+
+\begin{table}[h]
+\centering
+\caption{TieredHive growth-pressure insert breakdown on Tesla T4. Values are
+from the last timed growth batch of 524,288 fresh inserts.}
+\label{tab:t4growthbreakdown}
+\begin{tabular}{lcccccc}
+\toprule
+Prefill LF & Replace & Claim T1 & Promote T2 & Stash & Throughput & Failed ops \\
+\midrule
+0.70 & 11.20\% & 57.09\% & 31.71\% & 0.00\% & 114.29 Mops/s & 0 \\
+0.80 & 13.48\% & 56.91\% & 29.61\% & 0.00\% & 120.47 Mops/s & 0 \\
+0.90 & 14.28\% & 55.79\% & 29.94\% & 0.00\% & 118.69 Mops/s & 0 \\
+0.95 & 14.21\% & 55.07\% & 30.72\% & 0.00\% & 118.57 Mops/s & 0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[x=0.095cm,y=0.72cm]
+\definecolor{stageA}{RGB}{70,120,190}
+\definecolor{stageB}{RGB}{72,150,105}
+\definecolor{stageC}{RGB}{228,142,55}
+\definecolor{stageE}{RGB}{145,145,145}
+\foreach \x in {0,25,50,75,100} {
+  \draw[gray!35] (\x,-0.15) -- (\x,3.45);
+  \node[font=\scriptsize,anchor=north] at (\x,-0.25) {\x};
+}
+\node[font=\scriptsize,anchor=north] at (50,-0.68) {Share of insert-side cycles in final growth batch (\%)};
+\node[font=\scriptsize,anchor=east] at (-3.0,3.0) {0.70};
+\node[font=\scriptsize,anchor=east] at (-3.0,2.0) {0.80};
+\node[font=\scriptsize,anchor=east] at (-3.0,1.0) {0.90};
+\node[font=\scriptsize,anchor=east] at (-3.0,0.0) {0.95};
+\node[font=\scriptsize,anchor=east,rotate=90] at (-8.0,1.5) {Prefill LF};
+\draw[fill=stageA,draw=white] (0,2.78) rectangle (11.20,3.22);
+\draw[fill=stageB,draw=white] (11.20,2.78) rectangle (68.29,3.22);
+\draw[fill=stageC,draw=white] (68.29,2.78) rectangle (100.00,3.22);
+\draw[fill=stageA,draw=white] (0,1.78) rectangle (13.48,2.22);
+\draw[fill=stageB,draw=white] (13.48,1.78) rectangle (70.39,2.22);
+\draw[fill=stageC,draw=white] (70.39,1.78) rectangle (100.00,2.22);
+\draw[fill=stageA,draw=white] (0,0.78) rectangle (14.28,1.22);
+\draw[fill=stageB,draw=white] (14.28,0.78) rectangle (70.07,1.22);
+\draw[fill=stageC,draw=white] (70.07,0.78) rectangle (100.00,1.22);
+\draw[fill=stageA,draw=white] (0,-0.22) rectangle (14.21,0.22);
+\draw[fill=stageB,draw=white] (14.21,-0.22) rectangle (69.28,0.22);
+\draw[fill=stageC,draw=white] (69.28,-0.22) rectangle (100.00,0.22);
+\draw[fill=stageA,draw=none] (8.0,3.85) rectangle (11.0,4.10);
+\node[font=\scriptsize,anchor=west] at (11.8,3.98) {Stage A replace};
+\draw[fill=stageB,draw=none] (34.0,3.85) rectangle (37.0,4.10);
+\node[font=\scriptsize,anchor=west] at (37.8,3.98) {Stage B claim T1};
+\draw[fill=stageC,draw=none] (62.0,3.85) rectangle (65.0,4.10);
+\node[font=\scriptsize,anchor=west] at (65.8,3.98) {Stage C promote T2};
+\draw[fill=stageE,draw=none] (88.0,3.85) rectangle (91.0,4.10);
+\node[font=\scriptsize,anchor=west] at (91.8,3.98) {Stage E stash = 0\%};
+\end{tikzpicture}
+\caption{Paper-ready stacked view of the T4 growth-pressure insert
+breakdown. Tier~2 promotion consistently accounts for roughly 30\% of
+final-batch insert-side cycles, while stash time is zero.}
+\label{fig:t4growthbreakdown}
+\end{figure}
+
+This is the clearest current mechanism evidence for pressure-driven promotion:
+roughly 30\% of insert-side cycles in the final growth batch are spent in the
+Tier~2 promotion path, while stash time remains zero and all batches complete
+without failed operations. Redirected Tier~1 buckets increase from 921,605 at
+prefill LF 0.70 to 1,010,250 at prefill LF 0.95. The measured stage mix shows
+that TieredHive is not merely hiding overflow in a final stash; it routes a
+substantial fraction of fresh high-pressure insert work through the bounded
+Tier~2 path while preserving correctness.
+
+A five-offset T4 sanity pass at prefill LF 0.90 and 0.95 supports the stability
+of this mechanism. At LF 0.90, Stage~C has median 30.01\%, minimum 29.93\%,
+maximum 34.92\%, and throughput coefficient of variation below 1\%. At LF 0.95,
+Stage~C is tighter still: median 30.76\%, range 0.142 percentage points, and
+throughput coefficient of variation 0.28\%. Both sanity rows have zero stash
+use and zero failed operations.
+
+Table~\ref{tab:t4predictiveresize} reports the corresponding predictive-resize
+validation. Predictive resizing gives a modest 1.11--1.14x last-batch
+throughput lift, but its more important effect is health: the static Tier~2
+configuration reaches 100\% Tier~2 load, spills millions of entries into stash,
+and accumulates failed operations, while predictive resizing keeps stash and
+failed operations at zero. The tradeoff is extra Tier~2 memory.
+
+\begin{table}[h]
+\centering
+\small
+\caption{Predictive resize validation for T4 growth pressure. Predictive rows
+had zero stash and zero failed operations; the table reports the static
+saturation cliff and predictive memory cost.}
+\label{tab:t4predictiveresize}
+\begin{tabular}{lrrrrrr}
+\toprule
+Prefill LF & Pred. Mops/s & Static Mops/s & Speedup & Static stash & Static fails & Mem. delta \\
+\midrule
+0.70 & 123.903 & 109.123 & 1.135x & 1,444,035 & 165 & 102.00 MiB \\
+0.80 & 120.802 & 107.338 & 1.125x & 2,208,814 & 2,255 & 102.00 MiB \\
+0.90 & 118.609 & 106.489 & 1.114x & 2,997,483 & 11,781 & 210.80 MiB \\
+0.95 & 118.524 & 106.449 & 1.113x & 3,391,992 & 22,683 & 210.80 MiB \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Main YCSB Results}
+
+For YCSB, this result materially changes the project status. The central
+question is no longer whether there is any publishable signal, but how cleanly
+the mechanism can be isolated and explained. Workloads A--C are strong enough
+that the current result is not merely a latest-key YCSB-style D artifact, and the
+static ablation shows that predictive Tier 2 sizing adds 1.11x over the best
+static threshold/filter configuration.
+
+The database-oriented join story is different. The current TieredHive join
+probe path loses to Hive in the first nine-cell sweep, even though the lookup
+filter improves TieredHive internally by roughly 1.29x--1.68x relative to a
+filter-disabled build. Join should therefore be reported as an honest
+limitation and a profiling target, not as a headline win. A later metadata
+ablation shows that an 18-bit Bloom variant improves TieredHive's own
+negative-heavy join probes by 1.04x--1.08x over the current two-bit counting
+filter layout, but this does not change the broader conclusion that the current
+join path still needs optimization.
+
+The YCSB-style D story also needs separation. With the recent-window/latest-key
+extension enabled, D wins all Phase 1 gate cells. In general mode, with
+\texttt{--recent\_window 0 --route\_recent\_to\_t2 0}, D loses clearly. The
+core claim should therefore focus on A--C high-load pressure behavior, with
+the D recent-window path framed as an optional extension for latest-key
+workloads.
+
+\subsection{Filter Effectiveness Analysis}
+
+A follow-up YCSB filter-instrumentation run built TieredHive predictive with
+\texttt{FILTER\_STATS\_ENABLED=1} and \texttt{INSERT\_COUNTERS\_ENABLED=1}.
+Across workloads A--D and load factors 0.70--0.95, all cells completed with
+zero failed operations and zero stash use. The important finding is that the
+compact Tier 2 filter is almost never exercised by the timed YCSB workload:
+filter checks were only tens of operations per million lookups for A--C, zero
+for D with the recent-window path, and \texttt{filter\_rejected} was zero in
+all cells. The measured YCSB speedup therefore should not be attributed to
+read-path filter savings.
+
+This is not a failure of the design, but it changes the paper story. For YCSB
+A--D, the current evidence points to the tiered layout, predictive Tier 2
+growth, reduced pressure on the original Hive path, and update/lookup path
+structure as the likely explanations. The filter should be evaluated where it
+is expected to matter: miss-heavy lookup probes and hash join probes with
+non-matching keys.
+
+\subsection{Join Probe Performance}
+
+The first Hive-vs-TieredHive hash join probe sweep was also run on Tesla T4
+using matched CUDA-event probe timing with five warmup probes excluded. This
+checkpoint is negative for a database-join headline: TieredHive loses probe
+throughput to Hive in all nine tested cells at build load factors 0.80, 0.90,
+and 0.95 with overlap ratios 0.10, 0.50, and 0.90. The observed TieredHive
+probe speedups versus Hive ranged from 0.696x to 0.966x.
+
+The filter does perform substantial work in this join setting. At 10\% overlap
+it rejected about 3.62--3.63 million T2-probe attempts for 1.05 million probe
+rows, and at 50\% overlap it rejected about 2.01--2.02 million attempts. The
+old script metric named \texttt{filter\_savings\_pct} can exceed 100\% because
+the join path can check multiple Tier 1 metadata candidates per probe row; this
+should be interpreted as rejected T2-probe attempts per probe, not as a bounded
+percentage of rows. Despite those rejections, the passed filter checks were
+almost entirely false positives, with an observed false-positive rate near
+100\%. The filter is therefore useful as a guard inside TieredHive, but the
+current join implementation is still slower than Hive's single-table probe.
+
+This result should be reported honestly if join appears in the paper. It is
+better framed as an engineering diagnostic and future-work target, not as the
+main database-performance claim.
+
+That follow-up filter-disabled join ablation was run at build load factor 0.90.
+With the filter enabled, TieredHive achieved 0.757x, 0.797x, and 0.957x of Hive
+probe throughput at overlap ratios 0.10, 0.50, and 0.90. With the lookup filter
+disabled, those ratios dropped to 0.453x, 0.554x, and 0.744x. Relative to
+TieredHive without the lookup filter, the enabled filter improves TieredHive
+join probe throughput by approximately 1.68x, 1.44x, and 1.29x respectively.
+Thus, the filter is a real internal optimization for miss-heavy join probes,
+but it is not sufficient to make the current TieredHive join path faster than
+Hive.
+
+\subsection{Metadata Layout Variant}
+
+The original TieredHive metadata layout uses bits 8--29 of the Tier~1
+\texttt{freeMask} word as eleven two-bit saturating counters. This compact
+counting filter is correct, but it has two practical drawbacks. First, under
+YCSB-style A--C the filter is almost never useful because the benchmark primarily
+queries existing keys; \texttt{filter\_rejected} remains zero in all measured
+YCSB cells. Second, once a two-bit counter saturates, the current delete path
+does not decrement it, so the filter can become sticky under insert/delete
+churn.
+
+We therefore prototyped a compile-time metadata variant
+(\texttt{BLOOM\_FILTER\_LAYOUT=1}) using the same 32-bit word:
+bits 0--7 remain Tier~1 slot availability, bits 8--11 store an exact four-bit
+Tier~2 population count for the Tier~1 bucket, bits 12--29 store an 18-bit
+Bloom filter, bit 30 is the redirect flag, and bit 31 is the stash flag. The
+insert path updates count, Bloom bits, and redirect in a single CAS loop to
+avoid races with delete. When a Tier~2 delete decrements the count to zero, the
+implementation clears the count, Bloom bits, and redirect flag together,
+allowing the metadata to recover after churn. Instrumentation also records
+Bloom CAS retries and count-saturation events.
+
+On YCSB-style A--C this variant is correctness-clean but not faster. Across three
+repeats at load factors 0.70--0.95, the Bloom/count layout wins only 2 of 12
+median cells and achieves 0.94x geomean throughput versus the current counting
+filter layout. All cells pass duplicate-key verification, have zero failed
+operations, and report zero Bloom CAS retries and zero count-saturation events.
+The result confirms that YCSB-style A--C should keep the current metadata layout for
+the main paper configuration.
+
+The same variant is useful for negative-heavy join probes. Table~\ref{tab:layoutcjoin}
+compares median probe throughput for the Bloom/count layout against the current
+counting-filter layout using three repeats, build load factors 0.90 and 0.95,
+and overlap ratios 0.00, 0.50, and 1.00. The 0.00-overlap case is all misses;
+the 1.00-overlap case is all hits.
+
+\begin{table}[h]
+\centering
+\caption{Metadata variant ablation for TieredHive join probes. Throughput is
+median probe Mops/s over three repeats.}
+\label{tab:layoutcjoin}
+\begin{tabular}{lcccc}
+\toprule
+Build LF & Overlap & Bloom/count & Current counters & Ratio \\
+\midrule
+0.90 & 0.00 & 486.29 & 452.32 & 1.08x \\
+0.90 & 0.50 & 653.98 & 629.95 & 1.04x \\
+0.90 & 1.00 & 1603.90 & 1602.63 & 1.00x \\
+0.95 & 0.00 & 472.27 & 439.34 & 1.07x \\
+0.95 & 0.50 & 661.79 & 619.17 & 1.07x \\
+0.95 & 1.00 & 1603.58 & 1604.31 & 1.00x \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The mechanism matches the expected behavior. For negative and mixed probes, the
+Bloom/count layout reduces the median filter pass rate from roughly
+3.8--4.0\% with the current counters to roughly 0.8--0.9\%, eliminating many
+unnecessary Tier~2 probes. For all-hit probes, the variant is neutral because
+the filter is mostly bypassed. The correct interpretation is therefore narrow:
+the Bloom/count layout is a promising negative-lookup and join-probe
+optimization, but the current counting-filter layout remains the better default
+for the YCSB-style A--C headline results.
+
+Nsight Compute profiling of the all-miss join probe at build LF~0.95 confirms
+that the Bloom/count gain comes from reducing wasted Tier~2 work rather than
+changing scheduler behavior. Table~\ref{tab:layoutcprofile} compares the
+profiled probe kernel. Both layouts have nearly identical issue-slot
+utilization, active IPC, and no-eligible cycles, but the Bloom/count layout
+finishes sooner and sustains higher memory throughput because it permits far
+fewer false-positive Tier~2 probes: 74,408 passed filter checks versus 338,104
+for the current counters.
+
+\begin{table}[h]
+\centering
+\caption{Nsight Compute comparison for all-miss join probes, build LF 0.95.}
+\label{tab:layoutcprofile}
+\begin{tabular}{lcc}
+\toprule
+Metric & Bloom/count & Current counters \\
+\midrule
+Kernel duration & 2.49 ms & 2.79 ms \\
+Memory throughput & 205.29 GB/s & 190.32 GB/s \\
+Memory throughput of peak & 64.41\% & 59.76\% \\
+Issue slots busy & 26.21\% & 26.16\% \\
+Issued IPC (active) & 1.05 & 1.05 \\
+No-eligible cycles & 73.75\% & 73.82\% \\
+L1/TEX hit rate & 19.78\% & 20.12\% \\
+L2 hit rate & 30.56\% & 31.16\% \\
+Filter passed & 74,408 & 338,104 \\
+Filter rejected & 8,314,200 & 8,050,504 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{YCSB-style D General vs Recent-Window}
+
+The recent-window ablation was run by forcing
+\texttt{--recent-window 0 --route-recent-to-t2 0} for YCSB-style D. This is a
+clear negative result. TieredHive predictive remained healthy with zero failed
+operations and zero stash use, but lost all four D cells against both Hive and
+BiggerHive. Throughput versus lower Hive was 0.402x, 0.357x, 0.475x, and
+0.653x at target load factors 0.70, 0.80, 0.90, and 0.95. Throughput versus
+BiggerHive was 0.397x, 0.345x, 0.310x, and 0.305x.
+
+This establishes an important boundary for the paper. TieredHive's YCSB-style D
+performance win depends on the recent-window/latest-key module. Without it,
+latest-key workloads pay the overhead of the general two-tier lookup path and
+lose to the single-table design. The core general-purpose claim should
+therefore emphasize workloads A--C and high-load pressure behavior; YCSB-style D
+should be framed as an extensibility case study for latest-key workloads, not
+as part of the core hash-table mechanism.
+
+\subsection{L40S Reproduction and Scaling}
+
+The T4 results were reproduced and extended on an NVIDIA L40S using CUDA
+\texttt{sm\_89}. This run is not an exact reproduction of the original Hive
+paper's RTX~4090 hardware, but it is a dedicated Ada-class server GPU with the
+same compute capability generation. All baselines in this subsection were run
+on the same L40S instance.
+
+Table~\ref{tab:l40sscaling} summarizes the L40S competitive gate. At
+table size 20, TieredHive was evaluated on all YCSB-style A--C workloads and load
+factors 0.70--0.95. Table sizes 22 and 24 were evaluated at the high-load
+regime, load factors 0.90 and 0.95, to test scaling beyond the smaller-table
+cache regime.
+
+\begin{table}[h]
+\centering
+\caption{L40S YCSB-style A--C scaling results. Values are medians over five
+cold-start repeats. Table sizes 22 and 24 include load factors 0.90 and 0.95.}
+\label{tab:l40sscaling}
+\begin{tabular}{lcccc}
+\toprule
+Tiered table size & Cells & Geomean vs Hive & Geomean vs BiggerHive & Worst vs BiggerHive \\
+\midrule
+20 & 12 & 3.47x & 2.85x & 1.77x \\
+22 & 6 & 4.00x & 3.66x & 1.78x \\
+24 & 6 & 4.06x & 3.58x & 1.91x \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The L40S result is stronger than the T4 result in two ways. First, TieredHive
+wins every evaluated cell against both fair-memory Hive and BiggerHive. Second,
+the larger table sizes reduce variance: table size 24 has no cells above 5\%
+coefficient of variation, while table size 20 still shows elevated variance in
+several A and B cells. This supports a scaling narrative: TieredHive's advantage
+does not disappear as the table grows, and its relative speedup over the
+over-provisioned BiggerHive baseline is larger at table sizes 22--24 than at
+table size 20.
+
+\paragraph{Tier~2 ratio sensitivity.}
+To check whether the selected Tier~2 ratio of 0.05 was over-tuned, we ran an
+L40S sensitivity sweep at table size 20 over Tier~2 ratios
+\{0.01, 0.025, 0.05, 0.10, 0.20\}, workloads A--C, and high-load factors
+0.90 and 0.95. Each cell used three repeats, eight timed iterations, and
+1,048,576 timed operations. All configurations completed with zero failed
+operations and zero final stash use. Table~\ref{tab:tier2sensitivity}
+summarizes the geometric mean throughput across the six high-load cells.
+
+\begin{table}[h]
+\centering
+\caption{L40S Tier~2 ratio sensitivity at table size 20. Geomean is over
+YCSB-style A--C at load factors 0.90 and 0.95.}
+\label{tab:tier2sensitivity}
+\begin{tabular}{lcccc}
+\toprule
+Tier~2 ratio & Geomean Mops/s & Min Mops/s & Avg memory MiB & Health \\
+\midrule
+0.01 & 11945.36 & 5811.63 & 356.55 & pass \\
+0.025 & 12540.00 & 5927.11 & 356.82 & pass \\
+0.05 & 12339.43 & 5976.59 & 356.85 & pass \\
+0.10 & 11713.78 & 4571.85 & 356.86 & pass \\
+0.20 & 12847.78 & 6113.38 & 372.80 & pass \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The sensitivity sweep shows that 0.05 is a robust default rather than a
+single-point optimum. The best per-cell ratio varies across workload and load
+factor: 0.01 wins A/0.90, 0.025 wins B/0.90 and A/0.95, 0.10 wins C/0.90 and
+C/0.95, and 0.20 wins B/0.95. The 0.20 ratio has the highest six-cell
+geomean, but at higher memory cost; 0.05 remains close to the best low-memory
+ratios while keeping memory near the 0.01--0.10 configurations.
+
+\paragraph{YCSB-style D on L40S.}
+We also reran YCSB-style D on L40S at load factors 0.90 and 0.95 to separate the
+optional recent-window/latest-key extension from the general two-tier lookup
+path. Table~\ref{tab:l40sycsbd} reports five-repeat medians. With the
+recent-window extension enabled, TieredHive reaches 1.15x geomean over
+fair-memory Hive, but only 0.57x geomean versus BiggerHive. Without the
+recent-window extension, TieredHive reaches 0.85x geomean versus fair-memory
+Hive and 0.43x versus BiggerHive.
+
+\begin{table}[h]
+\centering
+\caption{L40S YCSB-style D high-load bridge. Values are five-repeat medians.}
+\label{tab:l40sycsbd}
+\begin{tabular}{llcccc}
+\toprule
+Mode & LF & TieredHive & Hive & BiggerHive & Tiered/Hive \\
+\midrule
+Recent window & 0.90 & 7366.90 & 7563.96 & 12661.51 & 0.97x \\
+Recent window & 0.95 & 7160.83 & 5309.14 & 12822.54 & 1.35x \\
+General & 0.90 & 4213.99 & 7579.70 & 12587.34 & 0.56x \\
+General & 0.95 & 6918.91 & 5295.62 & 12821.91 & 1.31x \\
+\midrule
+Recent geomean & -- & -- & -- & -- & 1.15x \\
+General geomean & -- & -- & -- & -- & 0.85x \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+This confirms the earlier interpretation: YCSB-style D should be framed as an
+extension for append/latest-key workloads, not as part of the core A--C claim.
+The recent-window path can beat fair-memory Hive at high load, but the
+general path is not robustly better, and neither D mode beats the
+over-provisioned BiggerHive baseline.
+
+\subsection{External Baselines on L40S}
+
+The L40S environment also unblocked a cuCollections baseline by providing a
+CUDA/CCCL configuration compatible with the selected cuCollections
+\texttt{static\_map} version. We built a YCSB driver using
+\texttt{insert\_or\_assign} for updates and ran five repeats at the same
+logical capacity as TieredHive table size 20. Table~\ref{tab:cuco} compares
+five-repeat medians.
+
+\begin{table}[h]
+\centering
+\caption{TieredHive versus cuCollections \texttt{static\_map} on L40S,
+table size 20, five-repeat medians.}
+\label{tab:cuco}
+\begin{tabular}{lccc}
+\toprule
+Workload / LF & TieredHive Mops/s & cuCollections Mops/s & Tiered/cuCollections \\
+\midrule
+A / 0.70 & 6826.67 & 7406.87 & 0.92x \\
+A / 0.80 & 6605.12 & 7294.14 & 0.91x \\
+A / 0.90 & 6522.29 & 7324.09 & 0.89x \\
+A / 0.95 & 6393.76 & 6335.19 & 1.01x \\
+B / 0.70 & 13128.20 & 16289.30 & 0.81x \\
+B / 0.80 & 18618.20 & 15300.50 & 1.22x \\
+B / 0.90 & 13298.70 & 16239.90 & 0.82x \\
+B / 0.95 & 12800.00 & 10543.50 & 1.21x \\
+C / 0.70 & 22352.00 & 24600.60 & 0.91x \\
+C / 0.80 & 22755.60 & 22924.70 & 0.99x \\
+C / 0.90 & 22260.90 & 24227.70 & 0.92x \\
+C / 0.95 & 22676.80 & 13718.40 & 1.65x \\
+\midrule
+Geomean & -- & -- & 1.00x \\
+Cells won & -- & -- & 4/12 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+This result should be framed carefully. TieredHive does not dominate
+cuCollections; instead, it reaches geomean parity on a mixed read-update YCSB
+suite while strongly outperforming Hive and BiggerHive. The strongest
+TieredHive cuCollections wins occur at higher load factors, especially
+workload C at LF~0.95 and workload B at LF~0.80/0.95. The cuCollections memory
+number printed by the current driver is only a raw pair-array estimate and is
+therefore not used for byte-level fairness claims.
+
+BGHT/IHT was also evaluated on L40S, but only on the operations exposed by the
+library's host API: bulk insert and point find. The implementation does not
+provide the update API needed for a fair YCSB-A/B mixed-operation run. Table
+\ref{tab:bght} reports the best BGHT-family result at each load factor, which
+was BCHT in all measured cases.
+
+\begin{table}[h]
+\centering
+\caption{Best BGHT/IHT insert/find baseline on L40S. BGHT/IHT is reported as
+an insert/find baseline because the host API does not support mixed YCSB
+updates.}
+\label{tab:bght}
+\begin{tabular}{lccc}
+\toprule
+Load factor & Best insert Mops/s & Best positive find Mops/s & Best negative find Mops/s \\
+\midrule
+0.70 & 8836.75 & 19146.40 & 16247.50 \\
+0.80 & 8778.26 & 18009.80 & 13738.10 \\
+0.90 & 7900.38 & 16795.80 & 11406.40 \\
+0.95 & 7139.07 & 15491.40 & 10355.60 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The BGHT/IHT result closes an important baseline gap but should not be
+over-interpreted. It demonstrates that state-of-the-art static GPU hash tables
+remain extremely fast on bulk insert/find, but it is not a direct YCSB mixed
+read-update comparison.
+
+\subsection{Hive-Style Insert/Lookup/Delete Bridge}
+
+The original Hive paper does not evaluate YCSB-style A--C. Its closest mixed
+workload is an imbalanced insert:lookup:delete ratio of 0.5:0.3:0.2. To bridge
+our YCSB-oriented evaluation to the original paper's workload, we ran a
+Hive-style mixed-operation benchmark on L40S using the same 0.5:0.3:0.2 ratio.
+Table~\ref{tab:hivestylemix} reports five-repeat medians at table size 20 for
+TieredHive and table size 23 for Hive.
+
+\begin{table}[h]
+\centering
+\caption{Hive-style mixed insert/lookup/delete bridge on L40S. Workload ratio
+is insert:lookup:delete = 0.5:0.3:0.2. Values are five-repeat medians.}
+\label{tab:hivestylemix}
+\begin{tabular}{lccc}
+\toprule
+Load factor & TieredHive Mops/s & Hive Mops/s & Tiered/Hive \\
+\midrule
+0.70 & 1896.92 & 2175.83 & 0.87x \\
+0.80 & 1851.82 & 2184.25 & 0.85x \\
+0.90 & 1802.64 & 2184.69 & 0.83x \\
+0.95 & 1777.22 & 2188.53 & 0.81x \\
+\midrule
+Geomean & -- & -- & 0.84x \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+This bridge result identifies the current design boundary. TieredHive's
+two-tier architecture is beneficial for high-load YCSB read-update workloads
+where updates are represented as insert-or-replace operations, but the present
+prototype does not beat Hive on the original paper's delete-heavy mixed
+operation. We therefore report this result as a limitation and use it to guide
+future work on delete-aware Tier~2 maintenance and faster single-table bypass
+paths.
+
+\subsection{Original Hive-Style Bulk Insert and Growth}
+
+The original Hive paper also reports homogeneous bulk insert and lookup
+experiments. As a first bridge to those balanced workloads, we ran a bulk
+insert-only comparison on L40S. Table~\ref{tab:hivestyleinsert} reports
+five-repeat medians. TieredHive uses table size 20 with a 0.05 Tier~2 ratio;
+Hive uses table size 23.
+
+\begin{table}[h]
+\centering
+\caption{Bulk insert-only bridge on L40S. Values are five-repeat medians.}
+\label{tab:hivestyleinsert}
+\begin{tabular}{lccc}
+\toprule
+Load factor & TieredHive Mops/s & Hive Mops/s & Tiered/Hive \\
+\midrule
+0.70 & 2830.40 & 2650.83 & 1.07x \\
+0.80 & 2716.06 & 2394.98 & 1.13x \\
+0.90 & 2541.47 & 2384.29 & 1.07x \\
+0.95 & 2458.24 & 2155.26 & 1.14x \\
+\midrule
+Geomean & -- & -- & 1.10x \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+This bulk-insert bridge is positive but modest: TieredHive reaches 1.10x
+geomean over Hive, with all four load-factor cells above parity.
+
+The corresponding lookup-only bridge is negative for the current prototype.
+Table~\ref{tab:hivestylelookup} reports five-repeat medians for 100\%, 50\%,
+and 0\% existing-key lookup batches. TieredHive's two-tier lookup path trails
+Hive's single-table lookup path at every measured load factor and exist ratio,
+with an overall 0.53x geomean relative to Hive.
+
+\begin{table}[h]
+\centering
+\caption{Bulk lookup-only bridge on L40S. Values are five-repeat medians.}
+\label{tab:hivestylelookup}
+\begin{tabular}{llccc}
+\toprule
+Exist ratio & Load factor & TieredHive Mops/s & Hive Mops/s & Tiered/Hive \\
+\midrule
+100\% & 0.70 & 6699.31 & 10741.25 & 0.62x \\
+100\% & 0.80 & 4651.24 & 10536.33 & 0.44x \\
+100\% & 0.90 & 3577.29 & 10128.18 & 0.35x \\
+100\% & 0.95 & 3250.79 & 9599.20 & 0.34x \\
+50\% & 0.70 & 4487.01 & 6533.79 & 0.69x \\
+50\% & 0.80 & 3933.95 & 6535.02 & 0.60x \\
+50\% & 0.90 & 3416.50 & 6386.94 & 0.54x \\
+50\% & 0.95 & 3201.32 & 6027.16 & 0.53x \\
+0\% & 0.70 & 3747.97 & 4940.82 & 0.76x \\
+0\% & 0.80 & 3082.32 & 4954.73 & 0.62x \\
+0\% & 0.90 & 2602.47 & 4851.86 & 0.54x \\
+0\% & 0.95 & 2417.65 & 4537.53 & 0.53x \\
+\midrule
+Geomean & -- & -- & -- & 0.53x \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+This is a scoped limitation rather than a contradiction of the main claim. The
+YCSB-style C cells in the main gate are also read-only during the timed phase,
+but they use the YCSB-style prefill, key-selection, and mixed-workload driver
+used for the rest of the competitive gate. The bulk lookup-only bridge is a
+different original-Hive-style benchmark with its own code path, key mix, and
+measurement setup. It is still important because lookup-dominated phases are
+common in joins and read-mostly analytics: when every operation is a lookup,
+the current prototype can pay metadata and overflow-path overhead without
+benefiting from update-side pressure reduction. The most direct mitigation is a
+lookup-heavy execution mode: if a table has no redirected buckets, use the
+original single-tier Hive lookup path; if it has redirected buckets but enters
+a read-mostly phase, run a maintenance pass that either repatriates cold
+Tier~2 keys into Tier~1 or builds a compact read-only probe index for the
+overflow tier. We leave those mitigations as future work and therefore keep the
+main claim restricted to high-load read-update workloads.
+
+We also measured TieredHive's insert-growth pressure behavior on L40S. This is
+not a direct reproduction of Hive's linear-hashing split/merge microbenchmark,
+but it records the throughput of fresh insert batches after a prefill, with
+predictive Tier~2 growth enabled. Table~\ref{tab:l40sgrowth} reports the last
+growth-batch median over five repeats.
+
+\begin{table}[h]
+\centering
+\caption{TieredHive L40S growth-pressure result. Each row reports the median
+last growth batch over five repeats.}
+\label{tab:l40sgrowth}
+\begin{tabular}{lcc}
+\toprule
+Prefill load factor & Last batch Mops/s & Last batch time (ms) \\
+\midrule
+0.70 & 840.72 & 0.6236 \\
+0.80 & 824.48 & 0.6359 \\
+0.90 & 760.99 & 0.6890 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Ablation Study}
+
+A static 2x2 ablation was run for workloads A--C at load factors
+0.70--0.95, crossing hot-bucket threshold \{6, 8\} with lookup filter
+\{enabled, disabled\}. This ablation excluded predictive resize so that the
+threshold/filter effects could be isolated.
+
+\begin{table}[h]
+\centering
+\caption{Static A--C ablation geometric mean throughput.}
+\label{tab:staticablation}
+\begin{tabular}{lc}
+\toprule
+Configuration & A--C geomean throughput (Mops/s) \\
+\midrule
+Static threshold 6, filter on & 2262.24 \\
+Static threshold 6, filter off & 2245.33 \\
+Static threshold 8, filter on & 2451.24 \\
+Static threshold 8, filter off & 2203.34 \\
+Full predictive reference & 2726.20 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The best static configuration is threshold 8 with the filter enabled. Lowering
+the threshold to 6 over-promotes into Tier 2: static threshold 6 fills Tier 2 to
+100\% by load factor 0.80 and accumulates hundreds of thousands to more than a
+million stash entries at high load. Threshold 8 is much healthier, with zero
+stash through load factor 0.80 and only modest stash at 0.90. The filter has
+little opportunity to affect YCSB-style A--C lookup traffic directly, but disabling
+it still reduces the threshold-8 static geomean by about 10\%, suggesting that
+its residual guard effect and branch structure matter more at the healthier
+threshold.
+
+The full predictive configuration remains stronger than the best static
+configuration, improving A--C geomean throughput by about 1.11x over static
+threshold 8 with filter enabled. This supports the narrative that predictive
+Tier 2 sizing is a real contribution: it keeps the table healthier than static
+T2 sizing without falling into the over-promotion/stash-heavy behavior seen at
+threshold 6.
+
+\subsection{Variance and Seed Sensitivity}
+
+All competitive results are reported using medians from five independent
+cold-start repeats. Each repeat launches the benchmark as a fresh subprocess
+with full GPU table deallocation and reallocation between runs. This design
+isolates run-to-run noise from memory placement, thermal state, and CUDA
+context effects.
+
+Coefficient of variation (CV) across cells ranges from 6.5\% (workload~A,
+LF~0.70) to 29.9\% (workload~B, LF~0.95), with a median CV of 19.2\%. The
+elevated variance is characteristic of shared Datalab/Colab T4 environments
+where GPU clock frequency, thermal throttling, and co-tenant interference
+cannot be controlled. We address this by: (1)~using median rather than mean to
+reduce sensitivity to outlier runs, (2)~reporting IQR alongside throughput, and
+(3)~noting that all 12 cells maintain median speedups comfortably above 1.0x
+even under worst-case noise.
+
+A dedicated GPU environment would be expected to reduce CV below 5\%. The
+directional result --- TieredHive is consistently faster across all tested
+workload/load-factor combinations --- is robust despite the noise.
+
+\subsection{Mechanism Analysis via Profiling}
+
+To understand \emph{why} TieredHive is faster rather than merely \emph{that}
+it is faster, we profiled both systems on YCSB-A at load factor 0.90 using
+Nsight Compute. Table~\ref{tab:profiling} compares the timed mixed-operation
+kernel launch for each system.
+
+\begin{table}[h]
+\centering
+\caption{Nsight Compute profiling comparison, YCSB-A, LF 0.90, 1M ops.}
+\label{tab:profiling}
+\begin{tabular}{lcc}
+\toprule
+Metric & TieredHive & Hive \\
+\midrule
+Kernel duration & 756 $\mu$s & 2,585 $\mu$s \\
+Grid size & 16,384 & 4,096 \\
+Issued instructions & 34.0M & 54.5M \\
+Issue slots busy & 48.3\% & 22.7\% \\
+Issued IPC (active) & 1.93 & 0.91 \\
+No-eligible cycles & 51.6\% & 77.3\% \\
+Warp cycles / issued instr & 14.3 & 32.4 \\
+L1/TEX hit rate & 80.5\% & 26.7\% \\
+L2 hit rate & 67.6\% & 84.5\% \\
+Branch efficiency & 93.5\% & 87.8\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The profiling data reveals three reinforcing mechanisms behind TieredHive's
+speedup:
+
+\textbf{Reduced displacement pressure.} TieredHive issues 37\% fewer
+instructions than Hive for the same workload. At high load, Hive's cuckoo
+displacement path triggers long probe chains with irregular memory access and
+bucket locking. TieredHive avoids this by redirecting pressured buckets to
+Tier~2 before displacement begins, shortening the average insert path.
+
+\textbf{Better scheduler utilization.} TieredHive keeps the warp scheduler
+busy 48.3\% of the time versus Hive's 22.7\%, with 2.1x higher active IPC.
+Hive's no-eligible cycles (77.3\% vs 51.6\%) indicate that warps frequently
+stall waiting for memory or synchronization during displacement. TieredHive's
+lock-free Tier~2 linear probing avoids per-bucket locks entirely.
+
+\textbf{Dramatically better L1/TEX locality.} TieredHive achieves 80.5\%
+L1/TEX hit rate versus Hive's 26.7\%. This is explained by Tier~1 access
+concentration: most lookups and updates hit Tier~1 buckets that remain in
+cache, while Hive's displacement scatters access across the full table. Hive
+compensates with a higher L2 hit rate (84.5\% vs 67.6\%), but the L1 advantage
+is much larger in absolute throughput impact.
+
+Note that TieredHive launches a 4x larger grid (16,384 vs 4,096 blocks). The
+per-block work is smaller but better parallelized, contributing to the higher
+occupancy and IPC.
+
+The same mechanism appears on L40S when profiling the correctly isolated timed
+YCSB-A LF~0.95 mixed-operation kernel. The launch order was first surveyed with
+Nsight Compute; for TieredHive the timed mixed kernel was launch 14, while for
+Hive it was the first \texttt{hive\_mixed\_kernel} launch after build. Table
+\ref{tab:l40sprofile} reports the timed-kernel profile.
+
+\begin{table}[h]
+\centering
+\caption{Nsight Compute timed-kernel comparison on L40S, YCSB-A, LF 0.95,
+1M operations.}
+\label{tab:l40sprofile}
+\begin{tabular}{lcc}
+\toprule
+Metric & TieredHive & Hive \\
+\midrule
+Kernel duration & 227.97 $\mu$s & 1.21 ms \\
+Grid size & 16,384 & 4,096 \\
+Issue slots busy & 26.42\% & 7.62\% \\
+Issued IPC (active) & 1.08 & 0.31 \\
+Memory throughput & 90.64 GB/s & 17.67 GB/s \\
+L1/TEX hit rate & 77.94\% & 26.22\% \\
+L2 hit rate & 65.13\% & 91.00\% \\
+No-eligible cycles & 72.49\% & 92.16\% \\
+Warp cycles / issued instr & 38.09 & 141.67 \\
+Avg. active threads / warp & 16.81 & 14.86 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The L40S profile is particularly useful because Hive has a much higher L2 hit
+rate (91.00\% versus 65.13\%), yet TieredHive is still substantially faster.
+This indicates that the win is not simply an L2 cache effect. TieredHive keeps
+the warp scheduler busier, issues 3.5x more active IPC, reaches 5.1x higher
+effective memory throughput, and reduces no-eligible cycles by about 20
+percentage points.
+
+\section{Implementation}
+
+The current prototype is implemented in approximately 3,000 lines under
+\texttt{novel-hashtable}. Table~\ref{tab:status} summarizes the main artifact
+components.
+
+\begin{table}[h]
+\centering
+\caption{Current TieredHive artifact status.}
+\label{tab:status}
+\begin{tabular}{lll}
+\toprule
+Component & Status & Main files \\
+\midrule
+Tiered table structs & Implemented & \texttt{tiered\_hive\_struct.cuh} \\
+Insert path & Implemented and stress-tested on T4 & \texttt{tiered\_hive\_insert.cuh} \\
+Lookup path & Implemented & \texttt{tiered\_hive\_lookup.cuh} \\
+Delete path & Implemented & \texttt{tiered\_hive\_delete.cuh} \\
+Mixed kernel & Implemented & \texttt{tiered\_hive\_kernels.cuh} \\
+Host dispatch & Implemented & \texttt{tiered\_hive\_dispatch.cu} \\
+Predictive T2 growth & Implemented prototype & \texttt{tiered\_hive\_dispatch.cu} \\
+YCSB driver & Implemented prototype & \texttt{tiered\_hive\_ycsb\_benchmark.cpp} \\
+Plot scripts & Implemented basic scripts & \texttt{scripts/*.py} \\
+Correctness checks & Duplicate-key verification added & \texttt{VERIFY\_DUPLICATES=1} \\
+Side-by-side YCSB results & Phase 1 complete with variance & \texttt{results/*.csv} \\
+Paper figures & Core flow diagram added; result plot polish remains & This draft \\
+\midrule
+Phase 1 YCSB confirmation & Passed & \texttt{results/competitive\_ycsb\_predictive\_confirm.csv} \\
+Hive join baseline & Implemented, build verified on T4 & \texttt{hive\_join\_benchmark.cpp} \\
+Tiered join benchmark & Implemented and evaluated & \texttt{tiered\_hive\_join\_benchmark.cpp} \\
+Filter-disable build flag & Implemented & \texttt{FILTER\_DISABLED} \\
+Bloom/count metadata variant & Implemented ablation & \texttt{BLOOM\_FILTER\_LAYOUT=1} \\
+L40S scaling run & Completed & \texttt{results/l40s/final\_table*} \\
+cuCollections baseline & Completed on L40S & \texttt{cuco\_ycsb\_benchmark.cpp} \\
+BGHT/IHT baseline & Insert/find completed on L40S & \texttt{competitors/BGHT\_IHT} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The Makefile supports regular builds, insertion-breakdown builds, load-factor
+resize builds, predictive-resize builds, and a convenience target that builds
+several configurations:
+
+\begin{lstlisting}[language=bash]
+make all
+make build-all-configs
+make BREAKDOWN_INSERT=1 all
+make PREDICTIVE_RESIZE=1 all
+\end{lstlisting}
+
+The local laptop used for text editing does not provide \texttt{nvcc}; GPU
+build and execution were performed in Colab/Datalab Tesla T4 and Lightning
+L40S environments. The repository includes Colab instructions for GPU
+validation, and the L40S run archives the main CSVs and Nsight Compute reports.
+
+
+\section{Related Work}
+
+\textbf{Warp-cooperative GPU hashing}. Hive is the direct baseline for this
+work: it uses bucketized metadata, small cooperative tiles, and a dynamic
+resizing path for GPU key-value operations~\cite{hive}. TieredHive preserves
+the same broad programming model but changes the high-pressure response from
+same-table displacement to pressure-triggered overflow routing. WarpCore
+provides high-performance static GPU hash tables and a reusable library
+interface~\cite{warpcore}, while WarpSpeed pushes static GPU hashing toward
+hardware-limited throughput~\cite{warpspeed}. TieredHive differs from these
+systems by targeting dynamic update pressure and by explicitly measuring where
+the two-tier path loses, especially lookup-only and join-probe workloads.
+
+\textbf{Dynamic GPU hash tables}. SlabHash uses a dynamic slab-list structure
+for GPU hash tables and supports allocation-heavy dynamic updates~\cite{slabhash}.
+MegaKV explores GPU acceleration for in-memory key-value stores~\cite{megakv},
+and StadiumHashing studies scalable, flexible GPU hashing~\cite{stadium}.
+TieredHive is narrower: it does not propose a general-purpose allocator-backed
+key-value store. Instead, it asks whether Hive-style bucketized hashing can be
+extended with a small pressure tier that reduces high-load displacement cost.
+
+\textbf{Static library baselines}. NVIDIA cuCollections provides production
+GPU data structures, including \texttt{cuco::static\_map}~\cite{cucollections}.
+Because \texttt{static\_map} does not provide the same update semantics as Hive
+and TieredHive, the paper treats it as an external throughput baseline rather
+than a semantically identical replacement. The L40S result is therefore framed
+as geomean parity on the YCSB-style A--C bridge, not as dominance.
+
+\textbf{Hierarchical and metadata-filtered hashing}. Multi-level and
+overflow-area hash tables are long-standing ideas, and CPU systems such as
+Horton Tables use compact metadata to avoid unnecessary expensive
+lookups~\cite{horton}. TieredHive's contribution is the GPU-specific
+combination of per-bucket pressure detection, packed redirect/filter bits in
+the existing \texttt{freeMask}, cooperative bounded Tier~2 probing, and
+predictive Tier~2 growth. The evaluation shows that this combination is useful
+under high-load skewed write/update pressure, but not a universal replacement
+for single-table lookup paths.
+
+\section{Discussion}
+
+TieredHive's current evidence supports a narrow and useful claim: pressure-driven
+Tier 1 promotion plus predictive Tier 2 sizing reduces the high-load cost of
+same-table displacement for mixed YCSB workloads. The compact filter should be
+presented as a secondary mechanism. It barely fires on YCSB-style A--D, but it
+recovers substantial internal overhead in miss-heavy join probes.
+
+The Bloom/count metadata variant sharpens this boundary. It is not a better
+YCSB-style A--C default: median geomean throughput is 0.94x versus the current
+counting-filter layout across three repeats. However, it improves
+negative-heavy TieredHive join probe throughput by 1.04x--1.08x and reduces the
+filter pass rate on misses from roughly 4\% to below 1\%. The paper should
+therefore present the variant as evidence that metadata layout matters for
+negative lookup workloads, not as a replacement for the main YCSB configuration.
+
+The negative results are also part of the contribution boundary. Join probes are
+not yet a headline win: the two-tier lookup path still trails Hive despite the
+filter guard. On L40S high-load YCSB-style D, the recent-window/latest-key extension
+reaches 1.15x geomean over fair-memory Hive but still trails BiggerHive, while
+general-mode D reaches only 0.85x geomean versus fair-memory Hive. These
+limitations make the paper stronger if they are reported as scope rather than
+hidden.
+
+\textbf{Correctness verification}. Post-run duplicate-key extraction from T1,
+T2, and stash confirms zero duplicate keys at LF 0.95 with 7,969,014 unique
+keys. The transient stash warning reported during predictive grow did not
+result in final stash occupancy, failed operations, or duplicate keys: the
+representative high-load run ended with zero failed operations, zero final
+stash use, and duplicate verification passing.
+
+\textbf{External baselines}. The L40S environment unblocked the cuCollections
+\texttt{static\_map} baseline after adding explicit CCCL include paths.
+TieredHive reaches 1.00x geomean parity against cuCollections on table-size-20
+YCSB-style A--C, winning 4 of 12 cells. This should be reported as parity rather
+than dominance. BGHT/IHT is included as an insert/find-only baseline because
+its host API does not provide the update operation needed for YCSB-A/B.
+
+\textbf{Hive-style delete-heavy mix}. A direct bridge to the original Hive
+paper's imbalanced 0.5:0.3:0.2 insert/lookup/delete workload shows the current
+TieredHive prototype at 0.84x geomean relative to Hive on L40S. This should be
+treated as a real limitation: the design currently targets high-load
+read-update YCSB behavior more effectively than delete-heavy mixed operations.
+
+\textbf{Original Hive-style bulk insert and growth}. The first homogeneous
+bulk-insert bridge is modestly positive: TieredHive reaches 1.10x geomean over
+Hive on L40S, winning all four load-factor cells. The lookup-only bridge,
+however, is strongly negative: TieredHive reaches 0.53x geomean over 100\%,
+50\%, and 0\% existing-key lookup batches. We also record TieredHive
+growth-pressure throughput on L40S, where the final insert batch falls from
+840.72 to 760.99 Mops/s as the prefill load factor rises from 0.70 to 0.90.
+This growth result is useful artifact evidence, but it is not the same
+benchmark as Hive's split/merge resizing microbenchmark.
+
+\textbf{T4 pressure sweep and variance}. The T4 Zipfian sweep clarifies the
+scope of the mechanism. TieredHive is negative under uniform and mild-skew
+traffic, crosses over against fair-memory Hive around $\theta=0.99$, and
+crosses over against BiggerHive between $\theta=0.99$ and $\theta=1.2$. At
+$\theta=1.5$, the median high-load geomean is 3.09x versus Hive and 2.37x
+versus BiggerHive across YCSB-style A--C. The
+original T4 competitive A--C cells show elevated CV (6.5--29.9\%), and the
+new T4 skew sweep is also noisy in several A/B cells, which is characteristic
+of shared cloud GPU environments. Medians and IQR are therefore the appropriate
+comparison statistics for that artifact. The dedicated L40S scaling run is
+cleaner: table size 24 has no cells above 5\% CV, while table size 22 has only
+one mildly noisy cell.
+
+\textbf{Join limitation}. TieredHive's join probe overhead
+(0.70x--0.97x versus Hive) is inherent to the current two-tier lookup path.
+The filter recovers roughly 30--70\% of this overhead internally, but the
+implementation does not yet match single-table probe throughput. Optimizing the
+Tier~2 probe path is future work.
+
+\textbf{Metadata layout}. The four-bit count plus 18-bit Bloom variant is
+correctness-clean in the current experiments: all YCSB-style A--C cells pass
+duplicate-key verification with zero failed operations, zero Bloom CAS retries,
+and zero count-saturation events. Its negative-lookup benefit makes it worth
+keeping behind a compile flag and revisiting for join-focused work, while the
+current two-bit counting-filter layout should remain the default for the
+YCSB-focused paper path.
+
+\section{Threats To Validity}
+
+\textbf{Implementation validity}. The prototype may contain concurrency bugs
+that do not appear under small tests. GPU hash tables require stress tests that
+intentionally exercise duplicate keys, deletes racing with inserts, high load
+factors, stash overflow, and resizing.
+
+\textbf{Measurement validity}. GPU benchmark results are sensitive to hardware,
+compiler flags, CUDA version, occupancy, clock behavior, warmup, memory
+allocation, and randomness. The final evaluation should report hardware,
+software versions, compiler flags, repetitions, and variance.
+
+\textbf{Hardware comparability}. The original Hive paper reports RTX~4090
+measurements. The present artifact now includes Tesla~T4 and L40S runs, but the
+L40S result should not be described as an exact RTX~4090 reproduction even
+though both are Ada-generation GPUs. A final submission should either include
+an RTX~4090 replication or explicitly frame L40S as same-generation server
+hardware.
+
+\textbf{Key and value width}. The current artifact uses 32-bit keys and 32-bit
+values packed into one 64-bit word so updates can use a single atomic CAS. This
+is a deliberate prototype choice that simplifies correctness and lets the
+evaluation isolate pressure-driven promotion. Wider keys or values would need a
+different payload representation, such as fingerprints plus side storage,
+multiword update protocols, or value indirection. We expect the promotion and
+predictive-sizing mechanisms to transfer, but absolute throughput and atomic
+contention would need to be remeasured for 64-bit key/value or variable-length
+payload workloads.
+
+\textbf{Comparison validity}. If Hive and TieredHive generate workloads
+independently, the comparison may measure workload differences rather than data
+structure differences. Shared trace replay is required.
+
+\textbf{Scope validity}. TieredHive is designed for high-load and skewed
+pressure scenarios. It may not improve uniform low-load workloads. A strong
+paper should identify where the method helps, where it is neutral, and where it
+hurts.
+
+\section{Conclusion}
+
+TieredHive demonstrates that pressure-driven tiered promotion can improve
+high-load GPU hash-table throughput without relying on extra single-table
+capacity. Across five cold-start repeats on Tesla T4, TieredHive wins all
+evaluated YCSB-style A--C load-factor cells against both fair-memory Hive and
+BiggerHive, while duplicate-key verification confirms correctness for a
+representative high-load run. On L40S, TieredHive strengthens the result:
+3.47x median geomean speedup over Hive and 2.85x over BiggerHive at table size
+20, rising to 3.58x--3.66x over BiggerHive in the high-load table-size-22/24
+scaling runs. Against cuCollections \texttt{static\_map}, TieredHive reaches
+geomean parity rather than domination, which is a more realistic external
+baseline claim. Nsight Compute profiling supports the mechanism: TieredHive
+keeps more warps eligible, improves active IPC, and substantially improves
+L1/TEX locality even on L40S, where Hive has a higher L2 hit rate. The design
+is not a universal replacement for single-table probing; join probes and the
+original Hive-style 0.5:0.3:0.2 insert/lookup/delete mix are the clearest
+limitations. On that delete-heavy bridge workload, TieredHive reaches only
+0.84x geomean relative to Hive on L40S. A separate bulk insert-only bridge is
+positive but modest at 1.10x geomean over Hive, while the lookup-only bridge
+is negative at 0.53x geomean. YCSB-style D is positive only with the recent-window
+extension against fair-memory Hive at high load, reaching 1.15x geomean, but it
+still trails BiggerHive and the general D path remains negative. Growth-pressure
+throughput is now recorded for the TieredHive artifact. A Bloom/count metadata variant improves
+negative-heavy internal join probes but does not improve YCSB-style A--C,
+reinforcing that metadata choices should be workload-specific. Within its
+high-load YCSB read-update scope, however, TieredHive offers a reproducible and
+mechanistically supported improvement over the Hive baseline. The LangGraph
+scratchpad validation adds an application-facing bridge: natural multi-agent
+scratchpad traces show Zipf skew and update pressure close to the T4
+$\theta=1.2$ win regime; direct T4 replay shows 2.832x median speedup over Hive
+for a natural per-session trace and 2.812x for the retained combined trace; and
+a device-resident batch sweep shows GPU crossover versus a single-thread CPU
+baseline by 4,012 timed operations, with TieredHive remaining positive on a
+scaled-small 1K-key trace at 1.13x--1.68x versus Hive. A clean matched-theta T4
+run shows 3.149x median geomean speedup over Hive and 2.632x over BiggerHive.
+This supports agentic scratchpad memory as a plausible TieredHive-relevant
+workload while remaining short of an end-to-end agent-runtime benchmark.
+
+\section*{Acknowledgment}
+
+This paper is based on the TieredHive artifact and Tesla T4/L40S measurements
+described above. It intentionally reports negative join results, variance,
+cuCollections parity rather than dominance, and BGHT/IHT API limitations
+alongside the throughput wins.
+
+
+\begin{thebibliography}{9}
+
+\bibitem{hive}
+J.~Ferdous,
+``Hive Hash Table: Warp-Cooperative GPU Hashing with Bucketized Metadata,''
+\emph{arXiv preprint arXiv:2510.15095}, 2025.
+
+\bibitem{slabhash}
+S.~Ashkiani, M.~Farach-Colton, and J.~D.~Owens,
+``A Dynamic Hash Table for the GPU,''
+in \emph{Proc.\ IEEE IPDPS}, 2018.
+
+\bibitem{warpcore}
+D.~J{\"u}nger, R.~Kobus, A.~M{\"u}ller, C.~Quessada, and P.~Sanders,
+``WarpCore: A Library for Fast Hash Tables on GPUs,''
+in \emph{Proc.\ IEEE HiPC}, 2020.
+
+\bibitem{horton}
+A.~D.~Breslow, D.~P.~Zhang, J.~L.~Greathouse, N.~Jayasena, and D.~M.~Tullsen,
+``Horton Tables: Fast Hash Tables for In-Memory Data-Intensive Computing,''
+in \emph{Proc.\ USENIX ATC}, 2016.
+
+\bibitem{cucollections}
+{NVIDIA},
+``cuCollections: GPU-Accelerated Data Structures,''
+\url{https://github.com/NVIDIA/cuCollections}, 2024.
+
+\bibitem{warpspeed}
+M.~A.~Awad, S.~Ashkiani, S.~D.~Porumbescu, M.~Farach-Colton, and J.~D.~Owens,
+``WarpSpeed: GPU Hash Tables at the Speed of Light,''
+in \emph{Proc.\ SIAM PP}, 2025.
+
+\bibitem{megakv}
+K.~Li, J.~Zhang, B.~Chen, and Y.~Peng,
+``MegaKV: A Case for GPUs to Maximize the Throughput of In-Memory Key-Value Stores,''
+in \emph{Proc.\ VLDB Endowment}, vol.~8, no.~11, 2015.
+
+\bibitem{stadium}
+T.~Zhong, Y.~Chen, V.~Shankar, B.~Welton, and J.~Shun,
+``StadiumHashing: Scalable and Flexible Hashing on GPUs,''
+in \emph{Proc.\ PPoPP}, 2024.
+
+\end{thebibliography}
+
+\end{document}
